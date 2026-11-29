@@ -93,6 +93,43 @@ test('three-slot save store keeps manual saves and two autosave snapshots', asyn
 });
 
 
+test('each parallel track connects to its matching lane in either placement direction', async () => {
+  const { closestEndpoint, offsetPoint, parallelTrackPaths, trackSectionGeometry } = await import('../src/geometry.js');
+  const junction = { lat: 38.9, lon: -77 };
+  const west = offsetPoint(junction, -200, 0);
+  const northeast = offsetPoint(junction, 100, 200);
+  const east = offsetPoint(northeast, 200, 0);
+  for (const gauge of ['standard', 'narrow']) {
+    for (let lanes = 2; lanes <= 6; lanes++) {
+      const previous = { track: gauge, lanes, points: [west, junction] };
+      const next = { track: gauge, lanes, points: [east, northeast] };
+      const start = closestEndpoint(junction, [previous], 1);
+      const end = closestEndpoint(northeast, [next], 1);
+      const forward = trackSectionGeometry(start, end, lanes).trackPaths;
+      const backward = trackSectionGeometry(end, start, lanes).trackPaths;
+      assert.equal(forward.length, lanes);
+      for (const [index, path] of forward.entries()) {
+        const from = parallelTrackPaths(previous)[index];
+        const to = parallelTrackPaths(next)[lanes - 1 - index];
+        assert.deepEqual(path[0], from.at(-1));
+        assert.deepEqual(path.at(-1), to.at(-1));
+        assert.ok(path[1].lon > path[0].lon);
+        assert.ok(path.at(-2).lon < path.at(-1).lon);
+        assert.deepEqual(backward[lanes - 1 - index][0], path.at(-1));
+        assert.deepEqual(backward[lanes - 1 - index].at(-1), path[0]);
+      }
+      const saved = JSON.parse(JSON.stringify({ lanes, ...trackSectionGeometry(start, { point: northeast }, lanes) }));
+      const continued = trackSectionGeometry(closestEndpoint(northeast, [saved], 1), { point: east }, lanes);
+      assert.deepEqual(continued.trackPaths.map(path => path[0]), saved.trackPaths.map(path => path.at(-1)));
+    }
+  }
+  const previous = { lanes: 2, points: [west, junction] };
+  const wider = trackSectionGeometry(closestEndpoint(junction, [previous], 1), { point: northeast }, 5);
+  const previousEnds = parallelTrackPaths(previous).map(path => path.at(-1));
+  assert.deepEqual(wider.trackPaths.slice(2, 4).map(path => path[0]), previousEnds);
+  assert.equal(new Set(wider.trackPaths.map(path => JSON.stringify(path[0]))).size, 5);
+});
+
 test('station dimensions are at map scale and connected tracks follow the endpoint tangent', async () => {
   const { distance } = await import('../src/railway.js');
   const { stationGeometry, closestEndpoint, trackGeometry } = await import('../src/geometry.js');

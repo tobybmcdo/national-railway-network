@@ -151,6 +151,21 @@ app.whenReady().then(async () => {
   }
 
   await waitFor('.slots');
+  assert.ok(await run(`(async () => {
+    const {createProjection} = await import('./geometry.js');
+    const canvas = document.querySelector('.home-map');
+    const {clientWidth:width,clientHeight:height} = canvas;
+    const {project} = createProjection({lat:37.8,lon:-78.5},Math.min(width/2900000,height/3400000),width,height);
+    const ctx = canvas.getContext('2d');
+    const opacityAt = (lat,lon) => {
+      const {x,y} = project({lat,lon});
+      return ctx.getImageData(Math.floor(x*canvas.width/width),Math.floor(y*canvas.height/height),1,1).data[3];
+    };
+    const home = document.querySelector('.home');
+    return width === home.clientWidth && height === home.clientHeight &&
+      getComputedStyle(canvas).pointerEvents === 'none' &&
+      opacityAt(42.3,-72) === 255 && opacityAt(32,-82) === 255 && opacityAt(35,-71) === 0;
+  })()`), 'Home background shows the Eastern Seaboard and the Atlantic');
   assert.deepEqual(await run(`(() => {
     const { backgroundColor, backgroundImage } = getComputedStyle(document.querySelector('.home'));
     return [backgroundColor, backgroundImage];

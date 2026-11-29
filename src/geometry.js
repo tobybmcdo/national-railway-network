@@ -2,6 +2,8 @@ import { distance } from './railway.js';
 
 const earthRadius = 6371000;
 const radians = Math.PI / 180;
+export const trackSpacing = 4.5;
+const trackPaths = new WeakMap();
 
 export function offsetPoint(point, east, north) {
   return {
@@ -23,15 +25,68 @@ export function closestEndpoint(point, infrastructure, radius) {
   for (const item of infrastructure) {
     const points = item.points;
     const candidates = [[points[0], points[1]], [points.at(-1), points.at(-2)]];
-    for (const [end, inside] of candidates) {
+    for (const [index, [end, inside]] of candidates.entries()) {
       const separation = distance(point, end);
       if (separation <= nearest) {
-        result = { point: end, inside, itemId: item.id };
+        result = { point: end, inside, itemId: item.id, item, atStart: index === 0 };
         nearest = separation;
       }
     }
   }
   return result;
+}
+
+export function parallelTrackPaths(item) {
+  if (item.trackPaths) return item.trackPaths;
+  let paths = trackPaths.get(item);
+  if (!paths) {
+    const { points, lanes } = item;
+    paths = Array.from({ length: lanes }, (_, index) => {
+      const offset = (index - (lanes - 1) / 2) * trackSpacing;
+      if (offset === 0) return points;
+      return points.map((point, pointIndex) => {
+        const before = points[Math.max(0, pointIndex - 1)];
+        const after = points[Math.min(points.length - 1, pointIndex + 1)];
+        const bearing = Math.atan2(after.lat - before.lat,
+          (after.lon - before.lon) * Math.cos(point.lat * radians));
+        return offsetPoint(point, -Math.sin(bearing) * offset, Math.cos(bearing) * offset);
+      });
+    });
+    trackPaths.set(item, paths);
+  }
+  return paths;
+}
+
+export function trackSectionGeometry(start, end, lanes) {
+  const points = trackGeometry(start.point, end.point, start.inside, end.inside);
+  if (lanes === 1 && !start.item && !end.item) return { points };
+
+  function connections(snap, atStart) {
+    if (!snap.item) return [];
+    const paths = parallelTrackPaths(snap.item);
+    // Align lane order with the new section's direction before pairing lanes.
+    const ordered = snap.atStart === atStart ? [...paths].reverse() : paths;
+    const first = Math.floor((ordered.length - lanes) / 2);
+    return Array.from({ length: lanes }, (_, index) => {
+      const path = ordered[index + first];
+      if (!path) return null;
+      return snap.atStart ? [path[0], path[1]] : [path.at(-1), path.at(-2)];
+    });
+  }
+
+  const starts = connections(start, true);
+  const ends = connections(end, false);
+  const paths = parallelTrackPaths({ points, lanes });
+  return {
+    points,
+    trackPaths: paths.map((path, index) => {
+      const from = starts[index];
+      const to = ends[index];
+      if (!from && !to) return path;
+      return trackGeometry(from ? from[0] : path[0], to ? to[0] : path.at(-1),
+        from ? from[1] : undefined, to ? to[1] : undefined);
+    }),
+  };
 }
 
 export function trackGeometry(start, end, startInside, endInside) {

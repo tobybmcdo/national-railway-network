@@ -1,5 +1,5 @@
 import { buildProject, buyTrain, catalog, cities, newWorld, projectCost } from './railway.js';
-import { closestEndpoint, createProjection, mercator, geographic, stationGeometry, trackGeometry } from './geometry.js';
+import { closestEndpoint, createProjection, mercator, geographic, stationGeometry, trackSectionGeometry } from './geometry.js';
 import { compileServices, getActiveTrains, servicePeriods, validateRoute } from './simulation.js';
 import { drawMap, layerOptions } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
@@ -98,7 +98,9 @@ async function home() {
     const entry = slots[index];
     card.append(element('strong',{},`Save ${entry.id}`),small(entry.world?.name ?? (entry.error ? 'Unable to open' : 'Empty slot')));
   });
+  const backdrop = element('canvas',{class:'home-map','aria-hidden':'true'});
   app.replaceChildren(element('section',{class:'launch home'},
+    backdrop,
     element('h1',{},'National Railway Network'),
     element('section',{class:'tool'},
       div('content stack',div('row',
@@ -109,6 +111,17 @@ async function home() {
         action('Settings',showStartSettings),
         action('Tutorial',showTutorial)),
       div('slots',cards)))));
+  function drawBackdrop() {
+    if (!backdrop.isConnected) return;
+    const zoom = Math.min(backdrop.clientWidth/2900000,backdrop.clientHeight/3400000);
+    drawMap(backdrop,{center:{lat:37.8,lon:-78.5},zoom},null,{repaint:drawBackdrop});
+  }
+  drawBackdrop();
+  const resize = new ResizeObserver(() => {
+    if (backdrop.isConnected) drawBackdrop();
+    else resize.disconnect();
+  });
+  resize.observe(backdrop);
 }
 function showStartSettings() {
   const appearance = select([['standard','Standard'],['contrast','High contrast']],localStorage.getItem('appearance') ?? 'standard');
@@ -316,7 +329,7 @@ function bindMap() {
       if (placement.kind === 'station') preview = {...placement,points:stationGeometry(position,placement.length,placement.heading)};
       else if (placement.start) {
         const end = snapped(position);
-        preview = {...placement,points:trackGeometry(placement.start.point,end.point,placement.start.inside,end.inside)};
+        preview = {...placement,...trackSectionGeometry(placement.start,end,placement.lanes)};
       }
       queueRepaint();
     }
@@ -362,15 +375,15 @@ function place(point) {
     updatePlacement();
     return;
   }
-  const end = snapped(point);
   let geometry;
-  if (data.kind === 'station') geometry = stationGeometry(point,data.length,data.heading);
+  if (data.kind === 'station') geometry = {points:stationGeometry(point,data.length,data.heading)};
   else {
+    const end = snapped(point);
     if (start.point.lat === end.point.lat && start.point.lon === end.point.lon) throw new Error('Choose two different points.');
-    geometry = trackGeometry(start.point,end.point,start.inside,end.inside);
+    geometry = trackSectionGeometry(start,end,data.lanes);
   }
   const project = activeDraft() ?? createProject();
-  project.items.push({...data,id:crypto.randomUUID(),points:geometry});
+  project.items.push({...data,id:crypto.randomUUID(),...geometry});
   cancelPlacement();
   refresh('Build');
   refresh('Projects');

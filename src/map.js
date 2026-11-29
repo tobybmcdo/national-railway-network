@@ -1,4 +1,4 @@
-import { createProjection, mercator, offsetPoint } from './geometry.js';
+import { createProjection, mercator, parallelTrackPaths, trackSpacing } from './geometry.js';
 import { cities, stationCenter } from './railway.js';
 import { basemapRevision, drawBasemap, drawNationalBorders, drawNationalMap } from './basemap.js';
 import { mapLayerEnabled } from './geography-layers.js';
@@ -151,7 +151,7 @@ export function drawMap(canvas, camera, world, options = {}) {
     backgrounds.set(canvas,background);
   }
   const signature = [width,height,dpi,camera.center.lat,camera.center.lon,camera.zoom,
-    !!world,!!options.picker,world ? basemapRevision : 0,...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
+    !!world,!!options.picker,basemapRevision,...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
   if (background.signature !== signature) {
     const surface = background.canvas;
     if (surface.width !== pixelsWide) surface.width = pixelsWide;
@@ -182,19 +182,12 @@ export function drawMap(canvas, camera, world, options = {}) {
     const station = item.kind === 'station';
     if (station && layers.stationFootprints === false && !draft) return;
     if (!station && layers.tracks === false && !draft) return;
-    const color = draft ? '#f3cd7c' : station ? '#a9d5f5' : '#b9cdda';
-    const spacing = 4.5 * localZoom;
-    const count = spacing < 1.3 ? 1 : item.lanes;
-    if ((count-1)*spacing/2+1.5*localZoom <= margin && !pathVisible(item.points)) return;
-    const first = item.points[0];
-    const last = item.points.at(-1);
-    const bearing = Math.atan2(last.lat-first.lat,(last.lon-first.lon)*Math.cos(first.lat*Math.PI/180));
+    const color = station ? (draft ? '#f3cd7c' : '#a9d5f5') : '#ffffff';
+    const spacing = trackSpacing * localZoom;
+    const paths = spacing < 1.3 ? [item.points] : parallelTrackPaths(item);
+    const weight = station ? Math.max(2,3*localZoom) : 1.5;
     ctx.setLineDash(draft ? [7,5] : []);
-    for (let i = 0; i < count; i++) {
-      const delta = (i-(count-1)/2)*4.5;
-      const points = delta === 0 ? item.points : item.points.map(point => offsetPoint(point,-Math.sin(bearing)*delta,Math.cos(bearing)*delta));
-      line(points,color,station ? Math.max(2,3*localZoom) : 1.5);
-    }
+    for (const points of paths) if (weight > margin || pathVisible(points)) line(points,color,weight);
     ctx.setLineDash([]);
     if (station) mark(stationCenter(item),3,color,layers.stationNames !== false && item.name);
   }
