@@ -3,6 +3,7 @@ import { distance } from './railway.js';
 const earthRadius = 6371000;
 const radians = Math.PI / 180;
 export const trackSpacing = 4.5;
+export const minimumCurveRadius = 100;
 const trackPaths = new WeakMap();
 
 export function offsetPoint(point, east, north) {
@@ -87,6 +88,33 @@ export function trackSectionGeometry(start, end, lanes) {
         from ? from[1] : undefined, to ? to[1] : undefined);
     }),
   };
+}
+
+export function trackCurvePercent(section) {
+  let tightness = 0;
+  for (const path of section.trackPaths ?? [section.points]) {
+    for (let i = 1; i < path.length - 1; i++) {
+      const [a, b, c] = [path[i - 1], path[i], path[i + 1]];
+      const northScale = earthRadius * radians;
+      const eastScale = northScale * Math.cos(b.lat * radians);
+      const ax = (b.lon - a.lon) * eastScale;
+      const ay = (b.lat - a.lat) * northScale;
+      const bx = (c.lon - b.lon) * eastScale;
+      const by = (c.lat - b.lat) * northScale;
+      const incoming = Math.hypot(ax, ay);
+      const outgoing = Math.hypot(bx, by);
+      if (!incoming || !outgoing) continue;
+      const cross = Math.abs(ax * by - ay * bx);
+      if (cross < incoming * outgoing * 1e-8) {
+        if (ax * bx + ay * by < 0) return Infinity;
+        continue;
+      }
+      const chord = Math.hypot(ax + bx, ay + by);
+      tightness = Math.max(tightness,
+        200 * minimumCurveRadius * cross / (incoming * outgoing * chord));
+    }
+  }
+  return tightness;
 }
 
 export function trackGeometry(start, end, startInside, endInside) {

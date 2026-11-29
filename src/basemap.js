@@ -92,6 +92,25 @@ function makePaths(data, project) {
   }));
 }
 
+function simplifyRoads(roads) {
+  return roads.map(road => {
+    if (road.length <= 4) return road;
+    const simplified = road.slice(0,2);
+    let [x,y] = simplified;
+    for (let i = 2; i < road.length-2; i += 2) {
+      const dx = road[i]-x;
+      const dy = road[i+1]-y;
+      // Twelve tile units are under one pixel at the regional zoom cutoff.
+      if (dx*dx+dy*dy < 144) continue;
+      x = road[i];
+      y = road[i+1];
+      simplified.push(x,y);
+    }
+    simplified.push(road.at(-2),road.at(-1));
+    return simplified;
+  });
+}
+
 const {lakes,greatLakes,rivers} = makePaths(nationalData,mercator);
 const publicLandPaths = makePaths(publicLandData,mercator);
 
@@ -324,14 +343,24 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
   function drawTiles(tiles) {
     const showBuildings = layers.buildings !== false && zoom >= .032;
     const showStreams = layers.water !== false && zoom >= streamZoom;
+    const showRoadDetail = zoom >= .032;
+    const enabled = {
+      green:layers.green !== false,water:layers.water !== false,streams:showStreams,
+      buildings:showBuildings,roads:layers.roads !== false && showRoadDetail,
+      mainRoads:layers.roads !== false && showRoadDetail,
+    };
     for (const {tile,left,top,size} of tiles) {
-      for (const [layer,paths] of Object.entries(tile.paths)) {
-        if (layer === 'buildings' && !showBuildings) continue;
-        if (layer === 'streams' && !showStreams) continue;
-        Object.assign(tile.drawPaths,makePaths({[layer]:paths}));
-        delete tile.paths[layer];
+      if (!showRoadDetail && layers.roads !== false && !tile.drawPaths.regionalRoads && tile.paths.mainRoads) {
+        Object.assign(tile.drawPaths,makePaths({regionalRoads:simplifyRoads(tile.paths.mainRoads)}));
       }
-      const { green,water,streams,roads,mainRoads,buildings } = tile.drawPaths;
+      for (const [layer,paths] of Object.entries(tile.paths)) {
+        if (tile.drawPaths[layer]) continue;
+        if (!(enabled[layer] ?? (layers.landUse !== false && Object.hasOwn(landUseStyles,layer)))) continue;
+        Object.assign(tile.drawPaths,makePaths({[layer]:paths}));
+        if (layer !== 'mainRoads') delete tile.paths[layer];
+      }
+      if (tile.drawPaths.mainRoads && tile.drawPaths.regionalRoads) delete tile.paths.mainRoads;
+      const { green,water,streams,roads,mainRoads,regionalRoads,buildings } = tile.drawPaths;
       ctx.save();
       ctx.beginPath();
       ctx.rect(left,top,size,size);
@@ -359,10 +388,11 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
       if (layers.roads !== false) {
         ctx.strokeStyle = '#617a90';
         ctx.lineWidth = .85*tileExtent/size;
-        if (zoom >= .032) ctx.stroke(roads);
+        if (showRoadDetail && roads) ctx.stroke(roads);
         ctx.strokeStyle = '#809bb0';
         ctx.lineWidth = 1.15*tileExtent/size;
-        ctx.stroke(mainRoads);
+        const paths = showRoadDetail ? mainRoads : regionalRoads;
+        if (paths) ctx.stroke(paths);
       }
       ctx.restore();
     }

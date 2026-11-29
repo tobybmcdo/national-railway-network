@@ -2,9 +2,9 @@ import overview from './basemap/us-boundaries-overview.js';
 
 const levels = [
   {minZoom:0,data:overview},
-  {minZoom:.00045,load:() => import('./basemap/us-boundaries-regional.js')},
-  {minZoom:.0045,load:() => import('./basemap/us-boundaries-local.js')},
-  {minZoom:.04,load:() => import('./basemap/us-boundaries-detail.js')},
+  {minZoom:.0009,load:() => import('./basemap/us-boundaries-regional.js')},
+  {minZoom:.009,load:() => import('./basemap/us-boundaries-local.js')},
+  {minZoom:.08,load:() => import('./basemap/us-boundaries-detail.js')},
 ];
 const cachedPaths = new WeakMap();
 

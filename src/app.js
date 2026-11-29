@@ -1,5 +1,5 @@
-import { buildProject, buyTrain, catalog, cities, newWorld, projectCost } from './railway.js';
-import { closestEndpoint, createProjection, mercator, geographic, stationGeometry, trackSectionGeometry } from './geometry.js';
+import { buildProject, buyTrain, catalog, cities, newWorld, pathLength, projectCost } from './railway.js';
+import { closestEndpoint, createProjection, mercator, geographic, stationGeometry, trackCurvePercent, trackSectionGeometry } from './geometry.js';
 import { compileServices, getActiveTrains, servicePeriods, validateRoute } from './simulation.js';
 import { drawMap, layerOptions } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
@@ -14,7 +14,7 @@ const speeds = [0,1,5,20];
 const tools = ['Projects','Build','Trains','Stations','Routes','Population','Metrics','Finances','Map','Settings','Help'];
 const windows = new Map();
 let slots = [];
-let world, slot, canvas, viewport, budget, clock, hint, camera;
+let world, slot, canvas, viewport, budget, clock, hint, trackReadout, camera;
 let schedules = [];
 let speed = 0;
 let placement = null;
@@ -211,12 +211,14 @@ function startWorld(id, value) {
   viewport.id = 'viewport';
   hint = div('placement');
   hint.hidden = true;
+  trackReadout = div('track-readout');
+  trackReadout.hidden = true;
   viewport.append(div('map-controls',
     action('+',() => zoomAt(1.6),{label:'Zoom in'}),
     action('−',() => zoomAt(.625),{label:'Zoom out'}),
     action('City',() => { camera = {center:world.city,zoom:.024}; repaint(); }),
     action('U.S.',showUS)
-  ),hint);
+  ),hint,trackReadout);
   budget = element('span',{id:'budget'});
   clock = element('span',{id:'clock'});
   const speedButtons = speeds.map(rate => action(rate ? `${rate}×` : 'Pause',() => {
@@ -273,6 +275,9 @@ function repaint() {
   drawMap(canvas,camera,world,{
     repaint,
     drafts:activeDraft()?.items,preview,anchor:placement?.start?.point,
+    inactiveDrafts:windows.has('Build')
+      ? world.projects.flatMap(project => project.id === selectedProject ? [] : project.items)
+      : [],
     routes:[...current.values()],trains:getActiveTrains(schedules,world.clock),
   });
   updateStatus();
@@ -305,12 +310,29 @@ function bindMap() {
   function mapPosition(point) {
     return createProjection(camera.center,camera.zoom,canvas.clientWidth,canvas.clientHeight).unproject(point);
   }
+  function updatePreview(point) {
+    if (!placement) return;
+    const position = mapPosition(point);
+    if (placement.kind === 'station') {
+      preview = {...placement,points:stationGeometry(position,placement.length,placement.heading)};
+    } else if (placement.start) {
+      const end = snapped(position);
+      if (samePoint(placement.start.point,end.point)) clearPreview();
+      else {
+        preview = {...placement,...trackSectionGeometry(placement.start,end,placement.lanes)};
+        showTrackReadout(point);
+      }
+    }
+    queueRepaint();
+  }
   canvas.addEventListener('wheel',event => {
     event.preventDefault();
-    const {x,y} = mouse(event);
-    zoomAt(Math.exp(-event.deltaY*.0015),x,y,queueRepaint);
+    const point = mouse(event);
+    zoomAt(Math.exp(-event.deltaY*.0015),point.x,point.y,queueRepaint);
+    if (!down) updatePreview(point);
   },{passive:false});
   canvas.addEventListener('pointerdown',event => {
+    if (event.button !== 0) return;
     canvas.setPointerCapture(event.pointerId);
     down = {...mouse(event),center:mercator(camera.center),moving:false};
   });
@@ -321,18 +343,11 @@ function bindMap() {
       const dy = point.y-down.y;
       if (down.moving || Math.hypot(dx,dy)>4) {
         down.moving = true;
+        clearPreview();
         camera.center = geographic({x:down.center.x-dx/camera.zoom,y:down.center.y+dy/camera.zoom});
         queueRepaint();
       }
-    } else if (placement) {
-      const position = mapPosition(point);
-      if (placement.kind === 'station') preview = {...placement,points:stationGeometry(position,placement.length,placement.heading)};
-      else if (placement.start) {
-        const end = snapped(position);
-        preview = {...placement,...trackSectionGeometry(placement.start,end,placement.lanes)};
-      }
-      queueRepaint();
-    }
+    } else updatePreview(point);
   });
   canvas.addEventListener('pointerup',event => {
     if (down && !down.moving && placement) {
@@ -340,7 +355,28 @@ function bindMap() {
     }
     down = null;
   });
-  canvas.addEventListener('pointercancel',() => { down = null; });
+  function hidePreview() {
+    clearPreview();
+    queueRepaint();
+  }
+  canvas.addEventListener('pointerleave',hidePreview);
+  canvas.addEventListener('pointercancel',() => { down = null; hidePreview(); });
+}
+function samePoint(a,b) {
+  return a.lat === b.lat && a.lon === b.lon;
+}
+function showTrackReadout({x,y}) {
+  const length = pathLength(preview.points);
+  const curve = trackCurvePercent(preview);
+  const label = length >= 1000 ? `${(length/1000).toFixed(2)} km` : `${Math.round(length)} m`;
+  const percent = Number.isFinite(curve) ? `${Math.ceil(curve)}%` : '∞%';
+  trackReadout.textContent = curve > 0 ? `${label} · Curve ${percent}` : label;
+  trackReadout.classList.toggle('too-tight',curve > 100);
+  trackReadout.hidden = false;
+  const left = x+14+trackReadout.offsetWidth <= viewport.clientWidth ? x+14 : x-14-trackReadout.offsetWidth;
+  const top = y+14+trackReadout.offsetHeight <= viewport.clientHeight ? y+14 : y-14-trackReadout.offsetHeight;
+  trackReadout.style.left = Math.max(0,left)+'px';
+  trackReadout.style.top = Math.max(0,top)+'px';
 }
 function snapped(point) {
   const items = [...world.stations,...world.tracks,...(activeDraft()?.items ?? [])];
@@ -350,7 +386,7 @@ function snapped(point) {
 }
 function startPlacement(data) {
   placement = data;
-  preview = null;
+  clearPreview();
   updatePlacement();
 }
 function updatePlacement() {
@@ -359,13 +395,19 @@ function updatePlacement() {
   if (placement) {
     const message = placement.kind === 'station' ? 'Click the map to place the station.'
       : placement.start ? 'Click the track end point.' : 'Click the track start point.';
-    hint.replaceChildren(div('row',message,action('Cancel',cancelPlacement)));
+    const cancel = placement.kind === 'station' || placement.start ? action('Cancel',cancelPlacement) : null;
+    hint.replaceChildren(div('row',message,cancel));
   }
   repaint();
 }
-function cancelPlacement() {
-  placement = null;
+function clearPreview() {
   preview = null;
+  trackReadout.hidden = true;
+}
+function cancelPlacement() {
+  if (placement?.kind === 'track') delete placement.start;
+  else placement = null;
+  clearPreview();
   if (world) updatePlacement();
 }
 function place(point) {
@@ -379,7 +421,7 @@ function place(point) {
   if (data.kind === 'station') geometry = {points:stationGeometry(point,data.length,data.heading)};
   else {
     const end = snapped(point);
-    if (start.point.lat === end.point.lat && start.point.lon === end.point.lon) throw new Error('Choose two different points.');
+    if (samePoint(start.point,end.point)) throw new Error('Choose two different points.');
     geometry = trackSectionGeometry(start,end,data.lanes);
   }
   const project = activeDraft() ?? createProject();
@@ -439,6 +481,10 @@ function closeTool(name) {
   toolResize.unobserve(panel);
   panel.remove();
   windows.delete(name);
+  if (name === 'Build') {
+    placement = null;
+    cancelPlacement();
+  }
   if (windows.size) limitToolResize();
 }
 function fitTool(panel, occupied, bounds, preferred) {
@@ -562,9 +608,19 @@ function tabs(names, selected, change) {
 
 function buildView(state, render) {
   const mode = state.mode ?? 'Track';
-  const options = tabs(['Track','Station'],mode,value => { state.mode = value; cancelPlacement(); render(); });
+  const options = tabs(['Track','Station'],mode,value => {
+    if (value === mode) return;
+    state.mode = value;
+    placement = null;
+    cancelPlacement();
+    render();
+  });
   const project = select([['','Create a project on placement'],...world.projects.map(item => [item.id,item.name])],selectedProject);
-  project.addEventListener('change',() => { selectedProject = project.value || undefined; repaint(); });
+  project.addEventListener('change',() => {
+    selectedProject = project.value || undefined;
+    if (placement?.kind === 'track' && placement.start) cancelPlacement();
+    else repaint();
+  });
   const lanes = select([1,2,3,4,5,6],state.lanes ?? 1);
   const track = select([['standard','Standard gauge'],['narrow','Narrow gauge']],state.track);
   const power = select([['none','None'],['overhead','Overhead'],['third rail','Third rail']],state.power);
@@ -573,6 +629,9 @@ function buildView(state, render) {
   const length = input('number',state.length ?? 180,{min:30,max:1200});
   const heading = input('number',state.heading ?? 90,{min:0,max:359});
   const platforms = select([1,2,3,4,5,6,7,8,9,10,11,12],state.platforms ?? 1);
+  const placementSettings = () => ({
+    kind:mode.toLowerCase(),lanes:Number(lanes.value),track:track.value,power:power.value,elevation:elevation.value,
+  });
   function updatePlatforms() {
     const limit = Number(lanes.value)*2;
     for (const option of platforms.options) option.disabled = Number(option.value)>limit;
@@ -581,22 +640,26 @@ function buildView(state, render) {
   lanes.addEventListener('change',updatePlatforms);
   updatePlatforms();
   for (const [key,control] of Object.entries({lanes,track,power,elevation,name,length,heading,platforms})) {
-    control.addEventListener('input',() => { state[key] = control.value; });
+    control.addEventListener('input',() => {
+      state[key] = control.value;
+      if (mode === 'Track') {
+        const start = placement.track === track.value ? placement.start : undefined;
+        startPlacement({...placementSettings(),start});
+      }
+    });
   }
+  if (mode === 'Track' && placement?.kind !== 'track') startPlacement(placementSettings());
   const extra = mode === 'Station'
     ? [field('Station name',name),field('Platforms',platforms),field('Length (m)',length),field('Heading (°)',heading)] : [];
   return [options,field('Project',project),div('fields',
     field('Parallel tracks',lanes),field('Track type',track),field('Electrification',power),field('Elevation',elevation),extra),
-    action('Place on map',() => {
-      const data = {kind:mode.toLowerCase(),lanes:Number(lanes.value),track:track.value,power:power.value,elevation:elevation.value};
-      if (mode === 'Station') {
-        if (!name.value.trim() || !length.value || !length.checkValidity() || !heading.value || !heading.checkValidity()) {
-          throw new Error('Enter a name, a station length from 30 to 1,200 m, and a heading from 0 to 359°.');
-        }
-        Object.assign(data,{name:name.value.trim(),length:Number(length.value),heading:Number(heading.value),platforms:Number(platforms.value)});
+    mode === 'Station' ? action('Place on map',() => {
+      if (!name.value.trim() || !length.value || !length.checkValidity() || !heading.value || !heading.checkValidity()) {
+        throw new Error('Enter a name, a station length from 30 to 1,200 m, and a heading from 0 to 359°.');
       }
-      startPlacement(data);
-    },{primary:true})];
+      startPlacement({...placementSettings(),name:name.value.trim(),length:Number(length.value),
+        heading:Number(heading.value),platforms:Number(platforms.value)});
+    },{primary:true}) : null];
 }
 function projectView(state, render) {
   const name = input('text','',{placeholder:'Project name',maxlength:60});

@@ -130,6 +130,18 @@ test('each parallel track connects to its matching lane in either placement dire
   assert.equal(new Set(wider.trackPaths.map(path => JSON.stringify(path[0]))).size, 5);
 });
 
+test('curve percentage uses the tightest parallel lane and 100% at a 100 m radius', async () => {
+  const { offsetPoint, trackCurvePercent } = await import('../src/geometry.js');
+  const center = { lat: 0, lon: 0 };
+  const arc = radius => [0, Math.PI / 4, Math.PI / 2].map(angle =>
+    offsetPoint(center, radius * Math.cos(angle), radius * Math.sin(angle)));
+  assert.equal(trackCurvePercent({ points: [center, offsetPoint(center, 100, 0)] }), 0);
+  assert.ok(Math.abs(trackCurvePercent({ points: arc(100) }) - 100) < 0.001);
+  assert.ok(trackCurvePercent({ points: arc(150), trackPaths: [arc(150), arc(90)] }) > 100);
+  const turn = offsetPoint(center, 10, 0);
+  assert.equal(trackCurvePercent({ points: [center, turn, center] }), Infinity);
+});
+
 test('station dimensions are at map scale and connected tracks follow the endpoint tangent', async () => {
   const { distance } = await import('../src/railway.js');
   const { stationGeometry, closestEndpoint, trackGeometry } = await import('../src/geometry.js');

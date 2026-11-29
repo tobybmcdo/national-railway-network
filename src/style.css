@@ -31,6 +31,8 @@ small,.secondary{color:var(--muted)}
 .map.placing{cursor:crosshair}
 .map-controls{position:absolute;left:.8rem;bottom:.8rem;display:flex;gap:.35rem}
 .placement{position:absolute;bottom:.8rem;left:50%;translate:-50%;max-width:42%;padding:.55rem;background:#182825}
+.track-readout{position:absolute;pointer-events:none;padding:.25rem .5rem;border-radius:var(--window-radius);background:#031926;color:#fff;font-size:.75rem;white-space:nowrap;font-variant-numeric:tabular-nums}
+.track-readout.too-tight{background:#a2252d}
 .tool{display:flex;flex-direction:column;position:absolute;top:1rem;right:1rem;width:420px;height:455px;max-width:calc(100% - 2rem);max-height:calc(100% - 2rem);min-width:270px;min-height:180px;resize:both;overflow:hidden;border-radius:var(--window-radius);background:var(--panel);box-shadow:0 12px 40px #080e11aa;border:1px solid #577168}
 .tool header{display:flex;justify-content:space-between;align-items:center;padding:.55rem .75rem;background:#1b2d2a;cursor:move;gap:.5rem;touch-action:none}
 .tool header h2{font-size:1.1rem}

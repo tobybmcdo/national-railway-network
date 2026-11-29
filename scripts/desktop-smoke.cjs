@@ -77,6 +77,35 @@ app.whenReady().then(async () => {
   })()`);
   assert.deepEqual(backgroundPaints,[1,2,3,4],
     'Train frames reuse the basemap at both zoom levels, layers and viewport changes redraw it');
+  const trackPixels = await run(`(async () => {
+    const {drawMap} = await import('./map.js');
+    const {createProjection} = await import('./geometry.js');
+    const camera = {center:{lat:0,lon:0},zoom:1};
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed;left:-1000px;width:160px;height:100px';
+    document.body.append(canvas);
+    try {
+      const {unproject} = createProjection(camera.center,camera.zoom,160,100);
+      const dpi = window.devicePixelRatio || 1;
+      const centerOfPixel = y => (Math.floor(y*dpi)+.5)/dpi;
+      const track = y => ({kind:'track',lanes:1,points:[
+        unproject({x:24,y:centerOfPixel(y)}),unproject({x:136,y:centerOfPixel(y)}),
+      ]});
+      const world = {tracks:[track(45)],stations:[],layers:{cities:false,terrain:false}};
+      drawMap(canvas,camera,world,{drafts:[track(51)],preview:track(75)});
+      const ctx = canvas.getContext('2d');
+      const pixel = (x,y) => [...ctx.getImageData(Math.floor(x*dpi),Math.floor(y*dpi),1,1).data];
+      return [45,51,75].map(y => Array.from({length:24},(_,index) => pixel(35+index,y)))
+        .concat([[pixel(80,48)]]);
+    } finally {
+      canvas.remove();
+    }
+  })()`);
+  for (const pixels of trackPixels.slice(0,3)) {
+    assert.ok(pixels.every(pixel => pixel.every(channel => channel === 255)),
+      'Built, draft and preview track strokes are solid white');
+  }
+  assert.deepEqual(trackPixels[3],[[24,33,43,255]],'Independently placed tracks share a dark backing');
   const corridorCoverage = await run(`(async () => {
     const {drawBasemap} = await import('./basemap.js');
     const {geographic,mercator} = await import('./geometry.js');
@@ -140,15 +169,17 @@ app.whenReady().then(async () => {
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
-  async function mapClick(x, y) {
+  async function mapPointer(x, y, ...events) {
     const top = await run("Math.round(document.querySelector('#viewport').getBoundingClientRect().top)");
     web.debugger.attach('1.3');
     try {
-      for (const type of ['mousePressed','mouseReleased']) {
+      for (const type of events) {
         await web.debugger.sendCommand('Input.dispatchMouseEvent', { type, x, y: y + top, button:'left', clickCount:1 });
       }
     } finally { web.debugger.detach(); }
   }
+  const mapClick = (x,y) => mapPointer(x,y,'mousePressed','mouseReleased');
+  const mapMove = (x,y) => mapPointer(x,y,'mouseMoved');
 
   await waitFor('.slots');
   assert.ok(await run(`(async () => {
@@ -468,10 +499,70 @@ app.whenReady().then(async () => {
     assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
   }
   await click('Track',tool('Build'));
-  await click('Place on map',tool('Build'));
+  assert.ok(await run(`
+    document.querySelector('.map').classList.contains('placing') &&
+    ![...document.querySelectorAll('section[aria-label=Build] button')].some(button => button.textContent === 'Place on map')
+  `),'The Track tab enables placement automatically');
   await mapClick(303,300);
+  await mapMove(303,305);
+  const tight = await run(`(() => {
+    const readout = document.querySelector('.track-readout');
+    return {text:readout.textContent,visible:!readout.hidden,color:getComputedStyle(readout).backgroundColor,
+      left:readout.offsetLeft,top:readout.offsetTop};
+  })()`);
+  assert.ok(tight.visible);
+  assert.match(tight.text,/^\d+ m · Curve \d+%$/);
+  assert.equal(tight.color,'rgb(162, 37, 45)');
+  assert.deepEqual([tight.left,tight.top],[317,319]);
+  await mapMove(460,300);
+  assert.ok(await run(`
+    !document.querySelector('.track-readout').hidden &&
+    !document.querySelector('.track-readout').classList.contains('too-tight') &&
+    /^\\d+\\.\\d+ km$/.test(document.querySelector('.track-readout').textContent)
+  `),'The straight preview shows only length and uses the normal color');
   await mapClick(572,300);
+  assert.ok(await run(`
+    document.querySelector('.track-readout').hidden &&
+    document.querySelector('.placement').textContent.includes('start point')
+  `),'Finishing a track immediately readies the next placement');
+  await mapClick(460,340);
+  await mapMove(520,340);
+  assert.ok(await run("!document.querySelector('.track-readout').hidden"));
+  await run("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");
+  assert.ok(await run(`
+    document.querySelector('.track-readout').hidden && document.querySelector('.map').classList.contains('placing')
+  `),'Escape clears the current track without leaving Track mode');
   await click('Projects','.toolbar');
+  await field('New project name','Second project',tool('Projects'));
+  await click('Create',tool('Projects'));
+  const projectStrokes = await run(`(() => {
+    const canvas = document.querySelector('.map');
+    const ctx = canvas.getContext('2d');
+    const stroke = ctx.stroke;
+    const project = document.querySelector('section[aria-label=Build] select');
+    const otherProject = project.value;
+    const originalProject = project.options[1].value;
+    const strokes = [];
+    ctx.stroke = function (...args) {
+      if (this.strokeStyle === '#ffffff') strokes.push(this.globalAlpha);
+      return stroke.apply(this,args);
+    };
+    try {
+      return [otherProject,originalProject,otherProject,originalProject].map(id => {
+        strokes.length = 0;
+        project.value = id;
+        project.dispatchEvent(new Event('change'));
+        return [...strokes];
+      });
+    } finally {
+      ctx.stroke = stroke;
+    }
+  })()`);
+  assert.deepEqual(projectStrokes,[[.35],[1],[.35],[1]],'Changing projects dims and restores the previous project track');
+  await click('×',tool('Build'));
+  assert.ok(await run("!document.querySelector('.map').classList.contains('placing')"));
+  await click('Projects','.toolbar');
+  await click('All projects',tool('Projects'));
   await click('Details',tool('Projects'));
   await click('Build project',tool('Projects'));
   assert.match(await run("document.querySelector('#notice').textContent"), /Project built/);
