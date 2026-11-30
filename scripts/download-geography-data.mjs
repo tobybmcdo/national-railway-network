@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { mercator } from '../src/geometry.js';
 import { geographyLayers } from '../src/geography-layers.js';
 import { writeTilePack } from './write-tile-pack.mjs';
-import { writeSharedBoundaries } from './build-shared-boundaries.mjs';
+import { writeInternationalBoundaries, writeSharedBoundaries } from './build-shared-boundaries.mjs';
 
 const tools = process.env.RAIL_MAP_TOOLS;
 if (!tools) throw Error('Set RAIL_MAP_TOOLS to the directory with the extracted geography files.');
@@ -82,7 +82,8 @@ async function loadBoundaries(grid,type) {
     if (!candidates.length) continue;
     const main = candidates.reduce((a,b) => b[0].length > a[0].length ? b : a);
     if (type === 'counties') {
-      counties.push({properties:{STATEFP:properties.STATEFP},geometry:{coordinates:candidates}});
+      const {STATEFP,STATE_NAME,NAMELSAD} = properties;
+      counties.push({properties:{STATEFP,STATE_NAME,NAMELSAD},geometry:{coordinates:candidates}});
     } else {
       for (const polygon of candidates) for (const ring of polygon) grid.boundary(ring);
     }
@@ -106,6 +107,11 @@ async function loadBoundaries(grid,type) {
 }
 
 for (const type of process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(geographyLayers)) {
+  if (type === 'international-borders') {
+    const data = await source.read(join(tools,'countries','ne_10m_admin_0_boundary_lines_land.shp'));
+    await writeInternationalBoundaries(directory,data.features);
+    continue;
+  }
   const {bundle,tileZoom} = geographyLayers[type];
   const grid = tileGrid(tileZoom);
   const places = type === 'places' || type === 'majorPlaces';

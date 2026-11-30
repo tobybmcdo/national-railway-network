@@ -2,6 +2,7 @@ import { mercator } from './geometry.js';
 import { cities } from './railway.js';
 import nationalData from './basemap/national-data.js';
 import publicLandData from './basemap/public-land-data.js';
+import airportData from './basemap/airport-data.js';
 import { corridorTiles, corridorTileSize } from './terrain-corridors.js';
 import { geographyLayers, mapLayerEnabled } from './geography-layers.js';
 import { boundariesForZoom, strokeBoundaryGroups } from './map-boundaries.js';
@@ -11,9 +12,10 @@ import countiesIndex from './basemap/geo-counties-index.js';
 import zipsIndex from './basemap/geo-zips-index.js';
 
 export const landUseStyles = {
-  universities:{label:'Universities and colleges',color:'#303a53'},
-  schools:{label:'Schools',color:'#393e38'},
+  schools:{label:'Schools, colleges and universities',color:'#514235'},
+  commercial:{label:'Shopping and commercial areas',color:'#49405e'},
   hospitals:{label:'Hospitals',color:'#3b3647'},
+  airports:{label:'Airports',color:'#465d6d'},
   nationalForests:{label:'National forests',color:'#1d4140'},
   nationalParks:{label:'National parks',color:'#24504a'},
 };
@@ -113,6 +115,29 @@ function simplifyRoads(roads) {
 
 const {lakes,greatLakes,rivers} = makePaths(nationalData,mercator);
 const publicLandPaths = makePaths(publicLandData,mercator);
+const airportTiles = Object.entries(airportData).map(([id,rings]) => {
+  const [x,y] = id.split(',').map(Number);
+  return {x,y,paths:makePaths({airports:rings})};
+});
+
+function drawAirports(ctx,origin,zoom,width,height) {
+  const size = regionalTileWidth*zoom;
+  const mapLeft = width/2-(circumference/2+origin.x)*zoom;
+  const mapTop = height/2-(circumference/2-origin.y)*zoom;
+  for (const {x,y,paths} of airportTiles) {
+    const left = mapLeft+x*size;
+    const top = mapTop+y*size;
+    if (left+size <= 0 || left >= width || top+size <= 0 || top >= height) continue;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left,top,size,size);
+    ctx.clip();
+    ctx.translate(left,top);
+    ctx.scale(size/tileExtent,size/tileExtent);
+    drawLandUse(ctx,paths);
+    ctx.restore();
+  }
+}
 
 function drawLandUse(ctx,paths) {
   for (const [layer,path] of Object.entries(paths)) {
@@ -154,25 +179,32 @@ export function drawNationalMap(ctx,camera,width,height,layers,repaint) {
 export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
   const {zoom} = camera;
   const {x,y} = mercator(camera.center);
-  const showCounties = layers.counties === true && zoom >= geographyLayers.counties.minZoom;
+  const showCounties = mapLayerEnabled(layers,'counties');
+  const closeZoom = zoom >= .009;
+  const strokeGroups = (groups,color,weight,dash = []) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = weight/zoom;
+    ctx.setLineDash(dash.map(length => length/zoom));
+    strokeBoundaryGroups(ctx,groups,x,-y,width,height,zoom);
+  };
   ctx.save();
   ctx.translate(width/2-x*zoom,height/2+y*zoom);
   ctx.scale(zoom,zoom);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   if (showCounties) {
-    ctx.strokeStyle = '#718299';
-    ctx.lineWidth = .85/zoom;
-    strokeBoundaryGroups(ctx,boundaries.counties,x,-y,width,height,zoom);
+    strokeGroups(boundaries.counties,'#718299',closeZoom ? .95 : .85,closeZoom ? [.1,3] : []);
   }
-  if (layers.states !== false || showCounties) {
-    ctx.strokeStyle = layers.states === false ? '#718299' : '#537488';
-    ctx.lineWidth = .85/zoom;
-    strokeBoundaryGroups(ctx,boundaries.states,x,-y,width,height,zoom);
+  if (layers.states !== false) {
+    strokeGroups(boundaries.states,'#537488',closeZoom ? 1 : .85,closeZoom ? [5,3] : []);
+  } else if (showCounties) {
+    strokeGroups(boundaries.states,'#718299',closeZoom ? .95 : .85,closeZoom ? [.1,3] : []);
   }
+  ctx.setLineDash([]);
   ctx.strokeStyle = '#48687a';
   ctx.lineWidth = 1.4/zoom;
   ctx.stroke(boundaries.land);
+  strokeGroups(boundaries.countries,closeZoom ? '#8b9aa8' : '#48687a',closeZoom ? 1.05 : 1.4);
   ctx.restore();
 }
 
@@ -248,6 +280,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
   else corridorTiles.forEach(releaseTerrain);
   if (zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false);
   else cityTerrain.forEach(releaseTerrain);
+  if (zoom >= .008 && layers.landUse !== false) drawAirports(ctx,origin,zoom,width,height);
   const nextTiles = new Map();
   if (zoom >= .008) for (const region of regions) {
     const x = width/2 + (region.center.x-origin.x)*zoom;
@@ -344,13 +377,14 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
     const showBuildings = layers.buildings !== false && zoom >= .032;
     const showStreams = layers.water !== false && zoom >= streamZoom;
     const showRoadDetail = zoom >= .032;
+    const showRoads = layers.roads !== false;
     const enabled = {
       green:layers.green !== false,water:layers.water !== false,streams:showStreams,
-      buildings:showBuildings,roads:layers.roads !== false && showRoadDetail,
-      mainRoads:layers.roads !== false && showRoadDetail,
+      buildings:showBuildings,roads:showRoads && showRoadDetail,
+      mainRoads:showRoads && showRoadDetail,roadLinks:showRoads,accessRoads:showRoads && showRoadDetail,
     };
     for (const {tile,left,top,size} of tiles) {
-      if (!showRoadDetail && layers.roads !== false && !tile.drawPaths.regionalRoads && tile.paths.mainRoads) {
+      if (!showRoadDetail && showRoads && !tile.drawPaths.regionalRoads && tile.paths.mainRoads) {
         Object.assign(tile.drawPaths,makePaths({regionalRoads:simplifyRoads(tile.paths.mainRoads)}));
       }
       for (const [layer,paths] of Object.entries(tile.paths)) {
@@ -360,7 +394,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
         if (layer !== 'mainRoads') delete tile.paths[layer];
       }
       if (tile.drawPaths.mainRoads && tile.drawPaths.regionalRoads) delete tile.paths.mainRoads;
-      const { green,water,streams,roads,mainRoads,regionalRoads,buildings } = tile.drawPaths;
+      const { green,water,streams,roads,mainRoads,regionalRoads,roadLinks,accessRoads,buildings } = tile.drawPaths;
       ctx.save();
       ctx.beginPath();
       ctx.rect(left,top,size,size);
@@ -385,16 +419,25 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
         ctx.fillStyle = '#718394';
         ctx.fill(buildings);
       }
-      if (layers.roads !== false) {
-        ctx.strokeStyle = '#617a90';
-        ctx.lineWidth = .85*tileExtent/size;
-        if (showRoadDetail && roads) ctx.stroke(roads);
-        ctx.strokeStyle = '#809bb0';
-        ctx.lineWidth = 1.15*tileExtent/size;
-        const paths = showRoadDetail ? mainRoads : regionalRoads;
-        if (paths) ctx.stroke(paths);
+      if (showRoads) {
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (showRoadDetail) {
+          strokeRoad(accessRoads,'#354b59',Math.max(.7,4*zoom));
+          strokeRoad(roads,'#3c5363',Math.max(.85,8*zoom));
+        }
+        strokeRoad(roadLinks,'#485f70',Math.max(.85,8*zoom));
+        // Let nearby carriageways blend as their projected widths grow.
+        strokeRoad(showRoadDetail ? mainRoads : regionalRoads,'#485f70',Math.max(1.15,24*zoom));
       }
       ctx.restore();
+
+      function strokeRoad(path,color,pixels) {
+        if (!path) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = pixels*tileExtent/size;
+        ctx.stroke(path);
+      }
     }
   }
 }

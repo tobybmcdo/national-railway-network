@@ -20,7 +20,9 @@ download script extracts city areas from the published archive, keeps the
 geometry used by the game, and groups it by display layer. The OSM snapshot
 timestamp is in each vector file. Gameplay uses the bundled files.
 The city extracts include mapped land-use polygons for universities and
-colleges, schools and kindergartens, and hospitals.
+colleges, schools and kindergartens, hospitals, and commercial and retail areas. The separate airport overlay
+contains mapped aerodrome polygons from the same source for the eight
+regional map areas.
 
 Each `.tiles` bundle concatenates individually gzip-compressed JSON tiles.
 The matching `-index.js` file records each tile's byte offset and length,
@@ -31,13 +33,15 @@ the [Protomaps CLI](https://docs.protomaps.com/pmtiles/cli) executable and insta
 `pmtiles`, `@mapbox/vector-tile`, and `pbf` in that directory with npm. Run
 `node scripts/download-basemap.mjs vectors` from the project root. To refresh
 the wider city extracts, run `node scripts/download-basemap.mjs regional`. To refresh
+airport boundaries, run `node scripts/download-basemap.mjs airports`. To refresh
 the terrain PNGs, run `node scripts/download-basemap.mjs terrain` with curl
 available. These tools are only needed to refresh the assets.
 
 ## Natural Earth
 
 The national map uses public-domain Natural Earth lakes and rivers
-from the 1:50m physical datasets.
+from the 1:50m physical datasets and U.S. international land boundaries from
+the 1:10m cultural dataset.
 
 - Use and redistribution: https://www.naturalearthdata.com/about/terms-of-use/
 - Physical datasets: https://www.naturalearthdata.com/downloads/50m-physical-vectors/
@@ -46,6 +50,10 @@ To regenerate the national bundle, install `shapefile` in `RAIL_MAP_TOOLS`
 and extract the corresponding Natural Earth archives into the
 `lakes` and `rivers` subdirectories. Run
 `node scripts/download-basemap.mjs national`.
+To regenerate the international lines and labels, extract
+`ne_10m_admin_0_boundary_lines_land.zip` into `countries` under
+`RAIL_MAP_TOOLS` and run
+`node scripts/download-geography-data.mjs international-borders`.
 
 ## National parks and forests
 

@@ -2,9 +2,25 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cities, newWorld, buildProject, buyTrain, routePlan } from '../src/railway.js';
+import { cities, newWorld, buildProject, buyTrain, findRailPath, routePlan } from '../src/railway.js';
 import { compileServices, getActiveTrains, validateRoute } from '../src/simulation.js';
 import { createSaveStore } from '../src/saves.js';
+
+test('overlap detection checks track lanes, elevations and shared endpoints', async () => {
+  const { overlapsTrackAtSameElevation, offsetPoint } = await import('../src/geometry.js');
+  const origin = {lat:39,lon:-77};
+  const point = (x,y) => offsetPoint(origin,x,y);
+  const track = (points,elevation = 'surface') => ({points,elevation,lanes:1});
+  const first = track([point(0,0),point(100,0)]);
+  assert.equal(overlapsTrackAtSameElevation(first,[track([point(100,0),point(0,0)])]),true);
+  assert.equal(overlapsTrackAtSameElevation(first,[track([point(50,-50),point(50,50)])]),true);
+  assert.equal(overlapsTrackAtSameElevation(first,[track([point(50,0),point(50,50)])]),true);
+  assert.equal(overlapsTrackAtSameElevation(first,[track([point(100,0),point(150,0)])]),false);
+  assert.equal(overlapsTrackAtSameElevation(first,[track([point(50,-50),point(50,50)],'elevated')]),false);
+  assert.equal(overlapsTrackAtSameElevation(first,[track([point(0,4.5),point(100,4.5)])]),false);
+  const curvedLane = {...first,trackPaths:[[point(0,0),point(50,20),point(100,0)]]};
+  assert.equal(overlapsTrackAtSameElevation(curvedLane,[track([point(50,10),point(50,30)])]),true);
+});
 
 function fixture() {
   const world = newWorld(cities[0]);
@@ -94,7 +110,8 @@ test('three-slot save store keeps manual saves and two autosave snapshots', asyn
 
 
 test('each parallel track connects to its matching lane in either placement direction', async () => {
-  const { closestEndpoint, offsetPoint, parallelTrackPaths, trackSectionGeometry } = await import('../src/geometry.js');
+  const { closestEndpoint, distance, offsetPoint, parallelTrackPaths, trackLaneMapping, trackSectionGeometry,
+    trackSpacing } = await import('../src/geometry.js');
   const junction = { lat: 38.9, lon: -77 };
   const west = offsetPoint(junction, -200, 0);
   const northeast = offsetPoint(junction, 100, 200);
@@ -108,6 +125,11 @@ test('each parallel track connects to its matching lane in either placement dire
       const forward = trackSectionGeometry(start, end, lanes).trackPaths;
       const backward = trackSectionGeometry(end, start, lanes).trackPaths;
       assert.equal(forward.length, lanes);
+      for (let lane = 1; lane < forward.length; lane++) {
+        for (const [index,point] of forward[lane].entries()) {
+          assert.ok(Math.abs(distance(point,forward[lane-1][index])-trackSpacing) < .01);
+        }
+      }
       for (const [index, path] of forward.entries()) {
         const from = parallelTrackPaths(previous)[index];
         const to = parallelTrackPaths(next)[lanes - 1 - index];
@@ -126,8 +148,50 @@ test('each parallel track connects to its matching lane in either placement dire
   const previous = { lanes: 2, points: [west, junction] };
   const wider = trackSectionGeometry(closestEndpoint(junction, [previous], 1), { point: northeast }, 5);
   const previousEnds = parallelTrackPaths(previous).map(path => path.at(-1));
-  assert.deepEqual(wider.trackPaths.slice(2, 4).map(path => path[0]), previousEnds);
-  assert.equal(new Set(wider.trackPaths.map(path => JSON.stringify(path[0]))).size, 5);
+  assert.deepEqual(wider.trackPaths.map(path => path[0]),[0,0,1,1,1].map(index => previousEnds[index]));
+  const middle = Math.floor(wider.points.length/2);
+  assert.ok(Math.abs(distance(wider.trackPaths[0][middle],wider.trackPaths[1][middle])-trackSpacing) < .01);
+  const corridor = {id:'corridor',kind:'track',lanes:6,track:'standard',points:[west,junction]};
+  const snap = closestEndpoint(junction,[corridor],1);
+  const existing = parallelTrackPaths(corridor);
+  const pairCenter = {lat:(existing[1].at(-1).lat+existing[2].at(-1).lat)/2,lon:junction.lon};
+  const pair = closestEndpoint(pairCenter,[corridor],1,2);
+  assert.equal(pair.firstLane,1);
+  const paired = trackSectionGeometry({point:northeast},pair,2);
+  assert.deepEqual(paired.trackPaths.map(path => path.at(-1)),[2,1].map(index => existing[index].at(-1)));
+  assert.ok(paired.trackPaths[0].every((point,index) =>
+    Math.abs(distance(point,paired.trackPaths[1][index])-trackSpacing) < .01));
+  const triple = closestEndpoint(existing[4].at(-1),[corridor],1,3);
+  assert.equal(triple.firstLane,3);
+  assert.deepEqual(trackLaneMapping(triple,3,true),[3,4,5]);
+  for (let existingCount = 1; existingCount <= 6; existingCount++) {
+    for (let newCount = 1; newCount <= 6; newCount++) {
+      const end = {item:{lanes:existingCount},atStart:false};
+      const first = Math.max(0,existingCount-newCount);
+      const mapping = trackLaneMapping(end,newCount,true,first);
+      assert.equal(mapping.length,newCount);
+      assert.deepEqual([...new Set(mapping)],Array.from({length:Math.min(newCount,existingCount)},(_,i) => first+i));
+      assert.deepEqual(trackLaneMapping(end,newCount,false,first),mapping.toReversed());
+    }
+  }
+  const outerLane = closestEndpoint(existing[5].at(-1),[corridor],1);
+  const directlySnapped = trackSectionGeometry(outerLane,{point:northeast},1);
+  assert.deepEqual(directlySnapped.trackPaths[0][0],existing[5].at(-1));
+  const selected = trackSectionGeometry({...snap,laneMap:[5]}, {point:northeast},1);
+  assert.deepEqual(selected.trackPaths[0][0],existing[5].at(-1));
+  const reverse = trackSectionGeometry({point:northeast},{...snap,laneMap:[2,0]},2);
+  assert.deepEqual(reverse.trackPaths.map(path => path.at(-1)),[2,0].map(index => existing[index].at(-1)));
+
+  const station = (id,points) => ({id,kind:'station',lanes:1,track:'standard',points});
+  const from = station('from',[offsetPoint(existing[5][0],-100,0),existing[5][0]]);
+  const disconnected = station('wrong lane',[offsetPoint(existing[0][0],-100,0),existing[0][0]]);
+  const to = station('to',[northeast,east]);
+  const world = {tracks:[corridor,{...selected,id:'branch',kind:'track',track:'standard',lanes:1,laneConnection:true}],
+    stations:[from,disconnected,to]};
+  const unit = {modelId:'diesel'};
+  const route = findRailPath(world,'from','to',unit);
+  assert.deepEqual(route.segments.find(segment => segment.itemId === 'corridor').points,existing[5]);
+  assert.equal(findRailPath(world,'wrong lane','to',unit),null);
 });
 
 test('curve percentage uses the tightest parallel lane and 100% at a 100 m radius', async () => {

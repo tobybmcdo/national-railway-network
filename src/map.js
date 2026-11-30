@@ -2,6 +2,7 @@ import { createProjection, mercator, parallelTrackPaths, trackSpacing } from './
 import { cities, stationCenter } from './railway.js';
 import { basemapRevision, drawBasemap, drawNationalBorders, drawNationalMap } from './basemap.js';
 import { mapLayerEnabled, placeLabelStyle } from './geography-layers.js';
+import { boundaryLabelAnchors } from './map-boundaries.js';
 
 export const layerOptions = {
   tracks:'Track', trains:'Moving trains', routes:'Route lines', arrows:'Route direction',
@@ -13,6 +14,7 @@ const gridSteps = [.0002,.0005,.001,.002,.005,.01,.02,.05,.1,.2,.5,1,2];
 const metersPerDegree = mercator({lat:0,lon:1}).x;
 const basemapLayers = ['states','counties','zips','landUse','water','terrain','roads','buildings','green','cities'];
 const backgrounds = new WeakMap();
+const inactiveTrackLayers = new WeakMap();
 const pathBounds = new WeakMap();
 const startingCityKeys = cities.map(city => ({...city,key:city.name.split(',')[0].toLowerCase()}));
 const boundaryLabels = {
@@ -66,8 +68,8 @@ function drawingTools(ctx,project,width,height) {
   return {line,mark};
 }
 
-function drawBackground(ctx,camera,projection,width,height,layers,world,options) {
-  const {line,mark} = drawingTools(ctx,projection.project,width,height);
+function drawBackground(ctx,labelContext,camera,projection,width,height,layers,world,options) {
+  const {line} = drawingTools(ctx,projection.project,width,height);
   const boundaries = drawNationalMap(ctx,camera,width,height,layers,options.repaint);
   if (camera.zoom > .0004) {
     const step = gridSteps.find(degrees => degrees*metersPerDegree*camera.zoom >= 96);
@@ -83,9 +85,50 @@ function drawBackground(ctx,camera,projection,width,height,layers,world,options)
   const labels = world ? drawBasemap(ctx,camera,width,height,layers,options.repaint) : [];
   drawNationalBorders(ctx,camera,width,height,layers,boundaries);
   if (layers.cities !== false) {
+    const {mark} = drawingTools(labelContext,projection.project,width,height);
     for (const city of cities) mark(city,options.picker ? 6 : 3,'#b9cdda',city.name);
   }
-  if (labels.length) drawGeographyLabels(ctx,projection,width,height,camera.zoom,labels,layers.cities !== false);
+  const occupied = drawGeographyLabels(labelContext,projection,width,height,camera.zoom,labels,layers.cities !== false);
+  if (world) drawBorderLabels(labelContext,camera,width,height,layers,boundaries,occupied);
+}
+
+function labelOverlap(a,b) {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+function drawBorderLabels(ctx,camera,width,height,layers,boundaries,occupied) {
+  const {zoom} = camera;
+  if (zoom < .009) return;
+  const {x,y} = mercator(camera.center);
+  const groups = [boundaries.countries];
+  if (mapLayerEnabled(layers,'states')) groups.push(boundaries.states);
+  if (zoom >= .032 && mapLayerEnabled(layers,'counties')) groups.push(boundaries.counties);
+  ctx.save();
+  ctx.font = '11px system-ui';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.strokeStyle = '#031926';
+  ctx.lineWidth = 3;
+  ctx.fillStyle = '#cbd7e0';
+  for (const boundaries of groups) {
+    for (const anchor of boundaryLabelAnchors(boundaries,x,-y,width,height,zoom)) {
+      const labels = anchor.pair.map((name,index) => {
+        const half = ctx.measureText(name).width/2+3;
+        const offset = (8+Math.abs(anchor.nx)*half+Math.abs(anchor.ny)*7)*(index ? -1 : 1);
+        const x = anchor.x+anchor.nx*offset;
+        const y = anchor.y+anchor.ny*offset;
+        return {name,x,y,left:x-half,right:x+half,top:y-7,bottom:y+7};
+      });
+      if (labels.some(box => box.left < 0 || box.right > width || box.top < 0 || box.bottom > height ||
+        occupied.some(other => labelOverlap(box,other)))) continue;
+      for (const label of labels) {
+        ctx.strokeText(label.name,label.x,label.y);
+        ctx.fillText(label.name,label.x,label.y);
+        occupied.push(label);
+      }
+    }
+  }
+  ctx.restore();
 }
 
 function drawGeographyLabels(ctx,projection,width,height,zoom,labels,showCities) {
@@ -121,13 +164,14 @@ function drawGeographyLabels(ctx,projection,width,height,zoom,labels,showCities)
     ctx.font = style.font;
     const half = ctx.measureText(name).width/2+7;
     const box = {left:x-half,right:x+half,top:y-10,bottom:y+10};
-    if (occupied.some(other => box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top)) continue;
+    if (occupied.some(other => labelOverlap(box,other))) continue;
     occupied.push(box);
     ctx.fillStyle = style.color;
     ctx.strokeText(name,x,y);
     ctx.fillText(name,x,y);
   }
   ctx.restore();
+  return occupied;
 }
 
 export function drawMap(canvas, camera, world, options = {}) {
@@ -146,20 +190,22 @@ export function drawMap(canvas, camera, world, options = {}) {
   const layers = world?.layers ?? {};
   let background = backgrounds.get(canvas);
   if (!background) {
-    background = {canvas:new OffscreenCanvas(pixelsWide,pixelsHigh)};
+    background = {canvas:new OffscreenCanvas(pixelsWide,pixelsHigh),labels:new OffscreenCanvas(pixelsWide,pixelsHigh)};
     backgrounds.set(canvas,background);
   }
   const signature = [width,height,dpi,camera.center.lat,camera.center.lon,camera.zoom,
     !!world,!!options.picker,basemapRevision,...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
   if (background.signature !== signature) {
-    const surface = background.canvas;
-    if (surface.width !== pixelsWide) surface.width = pixelsWide;
-    if (surface.height !== pixelsHigh) surface.height = pixelsHigh;
-    const base = surface.getContext('2d');
-    base.setTransform(1,0,0,1,0,0);
-    base.clearRect(0,0,pixelsWide,pixelsHigh);
-    base.setTransform(dpi,0,0,dpi,0,0);
-    drawBackground(base,camera,projection,width,height,layers,world,options);
+    const contexts = [background.canvas,background.labels].map(surface => {
+      if (surface.width !== pixelsWide) surface.width = pixelsWide;
+      if (surface.height !== pixelsHigh) surface.height = pixelsHigh;
+      const context = surface.getContext('2d');
+      context.setTransform(1,0,0,1,0,0);
+      context.clearRect(0,0,pixelsWide,pixelsHigh);
+      context.setTransform(dpi,0,0,dpi,0,0);
+      return context;
+    });
+    drawBackground(...contexts,camera,projection,width,height,layers,world,options);
     background.signature = signature;
   }
   const ctx = canvas.getContext('2d');
@@ -167,7 +213,15 @@ export function drawMap(canvas, camera, world, options = {}) {
   ctx.clearRect(0,0,pixelsWide,pixelsHigh);
   ctx.drawImage(background.canvas,0,0);
   ctx.setTransform(dpi,0,0,dpi,0,0);
-  if (!world) return projection;
+  if (!world) {
+    drawLabels();
+    return projection;
+  }
+  function drawLabels() {
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.drawImage(background.labels,0,0);
+    ctx.setTransform(dpi,0,0,dpi,0,0);
+  }
   const {line,mark} = drawingTools(ctx,project,width,height);
   const localZoom = camera.zoom / Math.cos(camera.center.lat * Math.PI / 180);
   const margin = 100;
@@ -190,20 +244,56 @@ export function drawMap(canvas, camera, world, options = {}) {
       return paths.filter(points => backingWeight > margin || pathVisible(points));
     });
   }
-  function drawTrackPaths(paths) {
-    // Draw the shared backing before the white lines so adjacent tracks stay distinct.
-    for (const points of paths) line(points,'#18212b',backingWeight);
-    for (const points of paths) line(points,'#ffffff',trackWeight);
+  function trackPath(paths) {
+    const path = new Path2D();
+    for (const points of paths) {
+      points.forEach((point,index) => {
+        const {x,y} = project(point);
+        if (index) path.lineTo(x,y);
+        else path.moveTo(x,y);
+      });
+    }
+    return path;
+  }
+  function strokeTracks(context,path,color,weight) {
+    context.strokeStyle = color;
+    context.lineWidth = weight;
+    context.stroke(path);
   }
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  const inactiveTracks = (options.inactiveDrafts ?? []).filter(item => item.kind === 'track');
-  ctx.globalAlpha = .35;
-  drawTrackPaths(visibleTrackPaths(inactiveTracks));
-  ctx.globalAlpha = 1;
-  drawTrackPaths(visibleTrackPaths(tracks));
+  const activePaths = visibleTrackPaths(tracks);
+  const activePath = activePaths.length ? trackPath(activePaths) : null;
+  if (activePath) strokeTracks(ctx,activePath,'#18212b',backingWeight);
+  const inactivePaths = visibleTrackPaths((options.inactiveDrafts ?? []).filter(item => item.kind === 'track'));
+  if (inactivePaths.length) {
+    let layer = inactiveTrackLayers.get(canvas);
+    if (!layer) {
+      layer = new OffscreenCanvas(pixelsWide,pixelsHigh);
+      inactiveTrackLayers.set(canvas,layer);
+    }
+    if (layer.width !== pixelsWide) layer.width = pixelsWide;
+    if (layer.height !== pixelsHigh) layer.height = pixelsHigh;
+    const dimmed = layer.getContext('2d');
+    dimmed.setTransform(1,0,0,1,0,0);
+    dimmed.clearRect(0,0,pixelsWide,pixelsHigh);
+    dimmed.setTransform(dpi,0,0,dpi,0,0);
+    dimmed.lineCap = 'round';
+    dimmed.lineJoin = 'round';
+    const path = trackPath(inactivePaths);
+    strokeTracks(dimmed,path,'#18212b',backingWeight);
+    strokeTracks(dimmed,path,'#ffffff',trackWeight);
+    // Fade the finished layer once so overlapping rails and section ends stay uniform.
+    ctx.globalAlpha = .35;
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.drawImage(layer,0,0);
+    ctx.setTransform(dpi,0,0,dpi,0,0);
+    ctx.globalAlpha = 1;
+  }
+  if (activePath) strokeTracks(ctx,activePath,'#ffffff',trackWeight);
   ctx.restore();
+  drawLabels();
 
   function stationFootprint(item, draft) {
     if (layers.stationFootprints === false && !draft) return;
@@ -218,6 +308,17 @@ export function drawMap(canvas, camera, world, options = {}) {
   for (const item of world.stations) stationFootprint(item,false);
   for (const item of pending) if (item.kind === 'station') stationFootprint(item,true);
   if (options.anchor) mark(options.anchor,6,'#f3cd7c');
+  if (options.laneConnections?.length) {
+    ctx.save();
+    ctx.globalAlpha = .5;
+    for (const {item,atStart,laneMap} of options.laneConnections) {
+      const paths = parallelTrackPaths(item);
+      for (const lane of new Set(laneMap)) {
+        mark(atStart ? paths[lane][0] : paths[lane].at(-1),5,'#f3cd7c');
+      }
+    }
+    ctx.restore();
+  }
   for (const { route, plan } of options.routes ?? []) {
     if (layers.routes === false && layers.arrows === false) break;
     for (const leg of plan.legs) {

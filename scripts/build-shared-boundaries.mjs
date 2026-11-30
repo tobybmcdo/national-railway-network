@@ -35,7 +35,7 @@ function simplify(points,tolerance) {
 
 function groupPaths(paths) {
   const groups = new Map();
-  for (const path of paths) {
+  for (const [path,names] of paths) {
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
     for (const [x,y] of path) {
       left = Math.min(left,x);
@@ -44,13 +44,14 @@ function groupPaths(paths) {
       bottom = Math.max(bottom,y);
     }
     const key = Math.floor((left+right)/200000)+','+Math.floor((top+bottom)/200000);
-    if (!groups.has(key)) groups.set(key,[Infinity,Infinity,-Infinity,-Infinity,[]]);
+    if (!groups.has(key)) groups.set(key,[Infinity,Infinity,-Infinity,-Infinity,[],[]]);
     const group = groups.get(key);
     group[0] = Math.min(group[0],left);
     group[1] = Math.min(group[1],top);
     group[2] = Math.max(group[2],right);
     group[3] = Math.max(group[3],bottom);
     group[4].push(encodePath(path));
+    group[5].push(names);
   }
   return [...groups.values()];
 }
@@ -68,6 +69,39 @@ function encodePath(points) {
 
 const indexOf = ref => ref < 0 ? ~ref : ref;
 
+function interiorSide(ring) {
+  const [x0,y0] = ring[0];
+  let area = 0;
+  for (let i = 1; i < ring.length; i++) {
+    const [x,y] = ring[i-1];
+    const [nextX,nextY] = ring[i];
+    area += (x-x0)*(nextY-y0)-(nextX-x0)*(y-y0);
+  }
+  return Math.sign(area);
+}
+
+export async function writeInternationalBoundaries(directory, features) {
+  const paths = [];
+  const names = {USA:'United States',CAN:'Canada',MEX:'Mexico'};
+  for (const {geometry,properties} of features) {
+    const {ADM0_A3_L:left,ADM0_A3_R:right} = properties;
+    if (!geometry || !names[left] || !names[right] || (left !== 'USA' && right !== 'USA')) continue;
+    const lines = geometry.type === 'MultiLineString' ? geometry.coordinates : [geometry.coordinates];
+    for (const line of lines) {
+      if (line.length < 2 || !line.every(([lon,lat]) => lon >= -126 && lat <= 50)) continue;
+      const points = line.map(([lon,lat]) => {
+        const {x,y} = mercator({lon,lat});
+        return [Math.round(x),Math.round(-y)];
+      });
+      // Projection into screen coordinates reverses the source's left/right normal.
+      paths.push([points,[names[right],names[left]]]);
+    }
+  }
+  if (!paths.length) throw Error('No U.S. international boundaries found.');
+  await writeFile(new URL('international-boundaries.js',directory),
+    '// Natural Earth 1:10m land boundaries, public domain. See LICENSE.md.\nexport default '+JSON.stringify(groupPaths(paths))+';\n');
+}
+
 export async function writeSharedBoundaries(directory, features, {topology,mergeArcs}) {
   const projected = features.map(({geometry,properties}) => ({
     type:'Feature',
@@ -82,16 +116,18 @@ export async function writeSharedBoundaries(directory, features, {topology,merge
   }));
   const data = topology({counties:{type:'FeatureCollection',features:projected}});
   const counties = data.objects.counties.geometries;
-  const stateByArc = Array.from(data.arcs,() => new Set());
-  const uses = new Uint16Array(data.arcs.length);
-  for (const county of counties) {
-    for (const index of new Set(county.arcs.flat(2).map(indexOf))) {
-      uses[index]++;
-      stateByArc[index].add(county.properties.STATEFP);
-    }
-  }
+  const neighbors = Array.from(data.arcs,() => [null,null]);
+  counties.forEach((county,countyIndex) => {
+    county.arcs.forEach((polygon,polygonIndex) => polygon.forEach((ring,ringIndex) => {
+      const side = interiorSide(projected[countyIndex].geometry.coordinates[polygonIndex][ringIndex]) *
+        (ringIndex === 0 ? 1 : -1);
+      for (const ref of ring) {
+        neighbors[indexOf(ref)][side*(ref < 0 ? -1 : 1) > 0 ? 0 : 1] = county.properties;
+      }
+    }));
+  });
   const borderRings = mergeArcs(data,counties).arcs.flat();
-  if (!borderRings.length || !stateByArc.some(states => states.size > 1)) {
+  if (!borderRings.length || !neighbors.some(([a,b]) => a && b && a.STATEFP !== b.STATEFP)) {
     throw Error('The Census county topology has no shared state or exterior boundaries.');
   }
 
@@ -113,8 +149,10 @@ export async function writeSharedBoundaries(directory, features, {topology,merge
     const states = [];
     const interior = [];
     arcs.forEach((path,index) => {
-      if (stateByArc[index].size > 1) states.push(path);
-      else if (uses[index] > 1) interior.push(path);
+      const [a,b] = neighbors[index];
+      if (!a || !b) return;
+      if (a.STATEFP !== b.STATEFP) states.push([path,[a.STATE_NAME,b.STATE_NAME]]);
+      else interior.push([path,[a.NAMELSAD,b.NAMELSAD]]);
     });
     const result = {land,states:groupPaths(states),counties:groupPaths(interior)};
     await writeFile(new URL('us-boundaries-'+level+'.js',directory),

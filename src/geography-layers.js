@@ -22,6 +22,6 @@ export function placeLabelStyle(type,population,zoom) {
 }
 
 export function mapLayerEnabled(layers,id) {
-  if (id === 'counties' || id === 'zips') return layers[id] === true;
+  if (id === 'zips') return layers[id] === true;
   return layers[id] !== false;
 }

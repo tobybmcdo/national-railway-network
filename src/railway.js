@@ -1,3 +1,6 @@
+import { distance, parallelTrackPaths } from './geometry.js';
+export { distance };
+
 export const cities = [
   ['Washington, D.C.', -77.0369, 38.9072],
   ['New York', -74.006, 40.7128],
@@ -22,15 +25,6 @@ export function newWorld(city, name = city.name) {
     clock: 360, stations: [], tracks: [], projects: [], fleet: [], routes: [],
     colors: [], layers: {}, createdAt: new Date().toISOString(),
   };
-}
-
-export function distance(a, b) {
-  const radians = Math.PI / 180;
-  const lat = (b.lat - a.lat) * radians;
-  const lon = (b.lon - a.lon) * radians;
-  const chord = Math.sin(lat / 2) ** 2
-    + Math.cos(a.lat * radians) * Math.cos(b.lat * radians) * Math.sin(lon / 2) ** 2;
-  return 12742000 * Math.asin(Math.min(1, Math.sqrt(chord)));
 }
 
 export function pathLength(points) {
@@ -109,6 +103,13 @@ export function endpoint(point) {
 export function findRailPath(world, origin, destination, unit) {
   const model = catalog.find(item => item.id === unit.modelId);
   if (!model) throw new Error('Unknown train model.');
+  const items = [...world.tracks, ...world.stations].filter(item => compatible(item,model));
+  // Older saves can contain centerline-only connections.
+  return findPath(items,origin,destination,parallelTrackPaths) ??
+    findPath(items.filter(item => !item.laneConnection),origin,destination,item => [item.points]);
+}
+
+function findPath(items,origin,destination,pathsFor) {
   const graph = new Map();
   function addEdge(from, to, points, item) {
     const edges = graph.get(from) ?? [];
@@ -116,19 +117,22 @@ export function findRailPath(world, origin, destination, unit) {
     graph.set(from, edges);
   }
 
-  for (const item of [...world.tracks, ...world.stations]) {
-    if (!compatible(item, model)) continue;
-    const start = endpoint(item.points[0]);
-    const end = endpoint(item.points.at(-1));
-    if (item.kind === 'station') {
-      const middle = stationCenter(item);
-      addEdge(start, item.id, [item.points[0], middle], item);
-      addEdge(item.id, start, [middle, item.points[0]], item);
-      addEdge(item.id, end, [middle, item.points.at(-1)], item);
-      addEdge(end, item.id, [item.points.at(-1), middle], item);
-    } else {
-      addEdge(start, end, item.points, item);
-      addEdge(end, start, item.points.toReversed(), item);
+  for (const item of items) {
+    for (const points of pathsFor(item)) {
+      const first = points[0];
+      const last = points.at(-1);
+      const start = endpoint(first);
+      const end = endpoint(last);
+      if (item.kind === 'station') {
+        const middle = stationCenter({points});
+        addEdge(start, item.id, [first, middle], item);
+        addEdge(item.id, start, [middle, first], item);
+        addEdge(item.id, end, [middle, last], item);
+        addEdge(end, item.id, [last, middle], item);
+      } else {
+        addEdge(start, end, points, item);
+        addEdge(end, start, points.toReversed(), item);
+      }
     }
   }
 

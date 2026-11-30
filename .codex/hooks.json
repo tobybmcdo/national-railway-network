@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/scripts/request-reload.cjs\"",
+            "commandWindows": "powershell.exe -NoProfile -Command \"& node (Join-Path (git rev-parse --show-toplevel) 'scripts/request-reload.cjs')\"",
+            "statusMessage": "Refreshing the railway game",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

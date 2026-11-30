@@ -7,3 +7,10 @@ contextBridge.exposeInMainWorld('railwaySaves', {
 contextBridge.exposeInMainWorld('railwayMap', {
   readTile: (bundle,id) => ipcRenderer.invoke('map:tile',bundle,id),
 });
+if (process.argv.includes('--railway-dev-reload')) {
+  contextBridge.exposeInMainWorld('railwayDevReload', {
+    onRequest: callback => { ipcRenderer.on('dev:reload-request', () => callback()); },
+    ready: state => { ipcRenderer.send('dev:reload-ready', state); },
+    resume: () => ipcRenderer.invoke('dev:reload-resume'),
+  });
+}

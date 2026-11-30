@@ -1,7 +1,9 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const assert = require('node:assert/strict');
-const { mkdtemp, rm } = require('node:fs/promises');
+const { mkdtemp, rm, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
+const { once } = require('node:events');
+const { enableDevReload } = require('../src/dev-reload.cjs');
 
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
@@ -28,8 +30,13 @@ app.whenReady().then(async () => {
   });
   const window = new BrowserWindow({
     show: false, width: 1390, height: 880,
-    webPreferences: { preload: join(__dirname, '../src/preload.cjs'), sandbox: true, contextIsolation: true, backgroundThrottling:false },
+    webPreferences: {
+      preload: join(__dirname, '../src/preload.cjs'), sandbox: true, contextIsolation: true,
+      backgroundThrottling:false, additionalArguments:['--railway-dev-reload'],
+    },
   });
+  const reloadSignal = join(directory,'.railway-reload');
+  enableDevReload(ipcMain,() => window,reloadSignal);
   const web = window.webContents;
   web.session.webRequest.onBeforeRequest({ urls:['http://*/*','https://*/*'] },(_details,reply) => reply({cancel:true}));
   const errors = [];
@@ -37,7 +44,13 @@ app.whenReady().then(async () => {
     if (event.level === 'error') errors.push(event.message);
   });
   await window.loadFile(join(__dirname, '../src/index.html'));
-  const run = code => web.executeJavaScript(code);
+  const run = async code => {
+    try {
+      return await web.executeJavaScript(code);
+    } catch (error) {
+      throw new Error(`Renderer evaluation failed: ${code.slice(0,240)}\n${errors.join('\n')}`,{cause:error});
+    }
+  };
   const backgroundPaints = await run(`(async () => {
     const {drawMap} = await import('./map.js');
     const canvas = document.createElement('canvas');
@@ -75,8 +88,8 @@ app.whenReady().then(async () => {
       canvas.remove();
     }
   })()`);
-  assert.deepEqual(backgroundPaints,[1,2,3,4],
-    'Train frames reuse the basemap at both zoom levels, layers and viewport changes redraw it');
+  assert.deepEqual(backgroundPaints,[2,4,6,8],
+    'Train frames reuse the basemap and labels, layers and viewport changes redraw both');
   const trackPixels = await run(`(async () => {
     const {drawMap} = await import('./map.js');
     const {createProjection} = await import('./geometry.js');
@@ -88,24 +101,52 @@ app.whenReady().then(async () => {
       const {unproject} = createProjection(camera.center,camera.zoom,160,100);
       const dpi = window.devicePixelRatio || 1;
       const centerOfPixel = y => (Math.floor(y*dpi)+.5)/dpi;
-      const track = y => ({kind:'track',lanes:1,points:[
-        unproject({x:24,y:centerOfPixel(y)}),unproject({x:136,y:centerOfPixel(y)}),
+      const track = (y,start = 24,end = 136) => ({kind:'track',lanes:1,points:[
+        unproject({x:start,y:centerOfPixel(y)}),unproject({x:end,y:centerOfPixel(y)}),
       ]});
       const world = {tracks:[track(45)],stations:[],layers:{cities:false,terrain:false}};
       drawMap(canvas,camera,world,{drafts:[track(51)],preview:track(75)});
       const ctx = canvas.getContext('2d');
       const pixel = (x,y) => [...ctx.getImageData(Math.floor(x*dpi),Math.floor(y*dpi),1,1).data];
-      return [45,51,75].map(y => Array.from({length:24},(_,index) => pixel(35+index,y)))
-        .concat([[pixel(80,48)]]);
+      const solid = [45,51,75].map(y => Array.from({length:24},(_,index) => pixel(35+index,y)));
+      const backing = pixel(80,48);
+      const empty = {...world,tracks:[]};
+      const sampleJoin = () => [42,45,48,51,54].map(y =>
+        Array.from({length:20},(_,index) => pixel(55+index,y)));
+      drawMap(canvas,camera,empty,{inactiveDrafts:[track(45),track(51)]});
+      const continuous = sampleJoin();
+      const left = [track(45,24,65),track(51,24,65)];
+      const right = [track(45,65,136),track(51,65,136)];
+      drawMap(canvas,camera,empty,{inactiveDrafts:[...left,...right]});
+      const joined = sampleJoin();
+      drawMap(canvas,camera,empty,{inactiveDrafts:left,drafts:right});
+      const mixed = [pixel(62,45),pixel(63,45),pixel(67,45)];
+      const connection = {item:{trackPaths:[track(45).points,track(58).points]},atStart:false,laneMap:[1]};
+      drawMap(canvas,camera,empty,{laneConnections:[connection]});
+      const dots = [pixel(136,45),pixel(136,58)];
+      const city = {lat:38.9072,lon:-77.0369};
+      const cityCamera = {center:city,zoom:1};
+      const cityProjection = createProjection(city,1,160,100);
+      const cityTrack = {kind:'track',lanes:1,points:[
+        cityProjection.unproject({x:24,y:50}),cityProjection.unproject({x:136,y:50}),
+      ]};
+      drawMap(canvas,cityCamera,{...empty,tracks:[cityTrack],layers:{...empty.layers,cities:true}});
+      const cityOverTrack = pixel(80,50);
+      return {solid,backing,continuous,joined,mixed,cityOverTrack,dots};
     } finally {
       canvas.remove();
     }
   })()`);
-  for (const pixels of trackPixels.slice(0,3)) {
+  for (const pixels of trackPixels.solid) {
     assert.ok(pixels.every(pixel => pixel.every(channel => channel === 255)),
       'Built, draft and preview track strokes are solid white');
   }
-  assert.deepEqual(trackPixels[3],[[24,33,43,255]],'Independently placed tracks share a dark backing');
+  assert.deepEqual(trackPixels.backing,[24,33,43,255],'Independently placed tracks share a dark backing');
+  assert.deepEqual(trackPixels.joined,trackPixels.continuous,'Dimmed sections and adjacent rails render as a uniform track');
+  assert.ok(trackPixels.mixed.every(([red]) => red > 80),'A dimmed rail stays visible up to its active connection');
+  assert.deepEqual(trackPixels.cityOverTrack,[185,205,218,255],'The city marker draws above a track');
+  assert.equal(trackPixels.dots[0][3],0,'Unselected track ends have no marker');
+  assert.ok(Math.abs(trackPixels.dots[1][3]-128) <= 1,'The selected endpoint has a translucent marker');
   const corridorCoverage = await run(`(async () => {
     const {drawBasemap} = await import('./basemap.js');
     const {geographic,mercator} = await import('./geometry.js');
@@ -184,17 +225,23 @@ app.whenReady().then(async () => {
   await waitFor('.slots');
   assert.ok(await run(`(async () => {
     const {createProjection} = await import('./geometry.js');
-    const canvas = document.querySelector('.home-map');
-    const {clientWidth:width,clientHeight:height} = canvas;
+    const image = document.querySelector('.home-map');
+    if (!(image instanceof HTMLImageElement)) return false;
+    await image.decode();
+    const {naturalWidth:width,naturalHeight:height} = image;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
     const {project} = createProjection({lat:37.8,lon:-78.5},Math.min(width/2900000,height/3400000),width,height);
     const ctx = canvas.getContext('2d');
+    ctx.drawImage(image,0,0);
     const opacityAt = (lat,lon) => {
       const {x,y} = project({lat,lon});
       return ctx.getImageData(Math.floor(x*canvas.width/width),Math.floor(y*canvas.height/height),1,1).data[3];
     };
     const home = document.querySelector('.home');
-    return width === home.clientWidth && height === home.clientHeight &&
-      getComputedStyle(canvas).pointerEvents === 'none' &&
+    return image.clientWidth === home.clientWidth && image.clientHeight === home.clientHeight &&
+      image.src.endsWith('/basemap/home-map.png') && getComputedStyle(image).pointerEvents === 'none' &&
       opacityAt(42.3,-72) === 255 && opacityAt(32,-82) === 255 && opacityAt(35,-71) === 0;
   })()`), 'Home background shows the Eastern Seaboard and the Atlantic');
   assert.deepEqual(await run(`(() => {
@@ -253,19 +300,45 @@ app.whenReady().then(async () => {
   } finally { web.debugger.detach(); }
   await click('Build','.toolbar');
   await click('Projects','.toolbar');
+  const toolFits = name => run(`(() => {
+    const content = document.querySelector(${JSON.stringify(tool(name)+' .content')});
+    return content.scrollHeight <= content.clientHeight && content.scrollWidth <= content.clientWidth;
+  })()`);
+  assert.ok(await toolFits('Build'),'Build opens without scrolling');
+  assert.ok(await toolFits('Projects'),'Projects opens without scrolling');
+  assert.ok(await run(`[...document.querySelector('section[aria-label=Build] .content').childNodes]
+    .every(node => node.nodeType !== Node.TEXT_NODE || !node.textContent.trim())`),
+    'Track mode omits the station-only button without rendering placeholder text');
+  const fieldColumns = await run(`(async () => {
+    const panel = document.querySelector('section[aria-label=Build]');
+    const fields = panel.querySelector('.fields');
+    const columnCount = () => getComputedStyle(fields).gridTemplateColumns.split(' ').length;
+    const layout = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const originalHeight = panel.style.height;
+    const stacked = columnCount();
+    panel.style.height = '250px';
+    await layout();
+    const squeezed = columnCount();
+    panel.style.height = originalHeight;
+    await layout();
+    return [stacked,squeezed,columnCount()];
+  })()`);
+  assert.deepEqual(fieldColumns,[1,2,1],'Tool fields only use two columns while vertically squeezed');
   const toolBox = name => run(`document.querySelector(${JSON.stringify(tool(name))}).getBoundingClientRect().toJSON()`);
   const buildBefore = await toolBox('Build');
   const projectsBefore = await toolBox('Projects');
+  assert.equal(buildBefore.width,350,'Build opens at the narrower default width');
+  assert.equal(projectsBefore.width,350,'Projects opens at the narrower default width');
   assert.ok(buildBefore.left-projectsBefore.right >= 8, 'Opening a tool leaves room between tools');
   web.debugger.attach('1.3');
   try {
     const x = Math.round(projectsBefore.left + 20);
     const y = Math.round(projectsBefore.top + 15);
     await web.debugger.sendCommand('Input.dispatchMouseEvent', {type:'mousePressed',x,y,button:'left',clickCount:1});
-    await web.debugger.sendCommand('Input.dispatchMouseEvent', {type:'mouseMoved',x:x+100,y,buttons:1});
+    await web.debugger.sendCommand('Input.dispatchMouseEvent', {type:'mouseMoved',x:x+60,y,buttons:1});
     assert.ok((await toolBox('Projects')).right > buildBefore.left,'Tools can overlap during a drag');
     assert.deepEqual(await toolBox('Build'),buildBefore,'Dragging leaves the other tool in place');
-    await web.debugger.sendCommand('Input.dispatchMouseEvent', {type:'mouseReleased',x:x+100,y,button:'left',clickCount:1});
+    await web.debugger.sendCommand('Input.dispatchMouseEvent', {type:'mouseReleased',x:x+60,y,button:'left',clickCount:1});
   } finally { web.debugger.detach(); }
   await run(`Promise.all(document.querySelector(${JSON.stringify(tool('Projects'))}).getAnimations()
     .map(animation => animation.finished))`);
@@ -275,6 +348,11 @@ app.whenReady().then(async () => {
   assert.deepEqual(await toolBox('Build'),buildBefore,'Dropping leaves the other tool in place');
   await click('×',tool('Projects'));
   await click('×',tool('Build'));
+  for (const name of ['Trains','Stations','Routes','Map','Settings']) {
+    await click(name,'.toolbar');
+    assert.ok(await toolFits(name),name + ' opens without scrolling');
+    await click('×',tool(name));
+  }
   assert.equal(await backgroundOf('.game .map'), 'rgb(3, 25, 38)');
   assert.equal(await backgroundOf('.game .toolbar'), 'rgb(3, 25, 38)');
   assert.equal(await backgroundOf('.game .statusbar'), 'rgb(3, 25, 38)');
@@ -300,7 +378,7 @@ app.whenReady().then(async () => {
       OffscreenCanvas.prototype.getContext = getContext;
     }
   })()`);
-  assert.equal(wheelPaints,1,'Wheel events in the same animation frame share one basemap redraw');
+  assert.equal(wheelPaints,2,'Wheel events in the same animation frame share one redraw of each cached map layer');
   await click('City','.map-controls');
   assert.equal(await hasOverview('#viewport canvas'), false, 'City button opens the local construction view');
   await click('U.S.','.map-controls');
@@ -308,7 +386,7 @@ app.whenReady().then(async () => {
   await click('Map','.toolbar');
   assert.deepEqual(await run(`[...document.querySelectorAll('.map-boundaries label')].map(label =>
     [label.textContent.trim(),label.querySelector('input').checked])`),
-    [['State borders',true],['County borders',false],['ZIP Code areas',false]]);
+    [['State borders',true],['County borders',true],['ZIP Code areas',false]]);
   const toggleLayer = name => run(`[...document.querySelectorAll('section[aria-label="Map"] label')].find(
     label => label.textContent.trim() === ${JSON.stringify(name)}
   ).querySelector('input').click()`);
@@ -331,7 +409,46 @@ app.whenReady().then(async () => {
   assert.equal((await landUsePixels()).nationalParks,0);
   await toggleLayer('Land-use colors');
   assert.deepEqual(await landUsePixels(),publicLand);
-  assert.equal(await run("document.querySelectorAll('.map-legend .map-swatch').length"),5);
+  assert.equal(await run("document.querySelectorAll('.map-legend .map-swatch').length"),6);
+  assert.ok(await run("[...document.querySelectorAll('.map-legend small')].some(entry => entry.textContent === 'Airports')"));
+  assert.deepEqual(await run(`[...document.querySelectorAll('.map-legend small')].map(entry => entry.textContent)
+    .filter(label => /Schools|Shopping/.test(label))`),
+    ['Schools, colleges and universities','Shopping and commercial areas']);
+  const airportPixels = await run(`(async () => {
+    const {drawBasemap,landUseStyles} = await import('./basemap.js');
+    const ctx = new OffscreenCanvas(320,240).getContext('2d');
+    const camera = {center:{lat:38.852,lon:-77.038},zoom:.07};
+    const airportColor = Number.parseInt(landUseStyles.airports.color.slice(1),16);
+    return [true,false].map(landUse => {
+      ctx.clearRect(0,0,320,240);
+      drawBasemap(ctx,camera,320,240,{landUse,terrain:false,roads:false,buildings:false,water:false,green:false},() => {});
+      const pixels = ctx.getImageData(0,0,320,240).data;
+      let count = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (((pixels[i] << 16) | (pixels[i+1] << 8) | pixels[i+2]) === airportColor && pixels[i+3] === 255) count++;
+      }
+      return count;
+    });
+  })()`);
+  assert.ok(airportPixels[0] > 100,'Reagan National Airport renders its land-use fill offline');
+  assert.equal(airportPixels[1],0,'Land-use toggle hides the airport fill');
+  const borderStyles = await run(`(async () => {
+    const {drawNationalBorders} = await import('./basemap.js');
+    const ctx = document.createElement('canvas').getContext('2d');
+    const camera = {center:{lat:0,lon:0},zoom:.05};
+    const groups = [[0,0,100,0,[[0,0,100,0]]]];
+    const styles = {};
+    ctx.stroke = () => {
+      const pixels = length => Number((length*camera.zoom).toFixed(2));
+      styles[ctx.strokeStyle] = {width:pixels(ctx.lineWidth),dash:ctx.getLineDash().map(pixels)};
+    };
+    drawNationalBorders(ctx,camera,300,150,{},
+      {land:new Path2D(),countries:groups,states:groups,counties:groups});
+    return styles;
+  })()`);
+  assert.deepEqual(borderStyles['#8b9aa8'],{width:1.05,dash:[]});
+  assert.deepEqual(borderStyles['#537488'],{width:1,dash:[5,3]});
+  assert.deepEqual(borderStyles['#718299'],{width:.95,dash:[.1,3]});
   const nationalPixels = () => run(`(() => {
     const canvas = document.querySelector('#viewport canvas');
     const pixels = canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
@@ -396,7 +513,7 @@ app.whenReady().then(async () => {
     for (let i = 0; i < pixels.length; i += 4) {
       hash = Math.imul(hash,31) + pixels[i] + 3*pixels[i+1] + 7*pixels[i+2] + 11*pixels[i+3] | 0;
       if (pixels[i] === 113 && pixels[i+1] === 131 && pixels[i+2] === 148 && pixels[i+3] === 255) buildings++;
-      if ((i/4)%canvas.width < canvas.width*.22 && pixels[i] === 128 && pixels[i+1] === 155 && pixels[i+2] === 176) outskirtsRoads++;
+      if ((i/4)%canvas.width < canvas.width*.22 && pixels[i] === 72 && pixels[i+1] === 95 && pixels[i+2] === 112) outskirtsRoads++;
     }
     return {hash,buildings,outskirtsRoads};
   })()`);
@@ -407,7 +524,7 @@ app.whenReady().then(async () => {
   }
   assert.ok((await mapPixels()).buildings, 'Building footprints render without network access');
   assert.ok((await mapPixels()).outskirtsRoads, 'Main roads render well beyond the downtown extract while offline');
-  assert.equal(await run("document.querySelector('.map-credit a').href"),'https://www.openstreetmap.org/copyright');
+  assert.equal(await run("!!document.querySelector('.statusbar .map-credit')"),false);
   await click('Map','.toolbar');
   await waitForTileReads();
   const streetWater = await waterDraws();
@@ -424,14 +541,14 @@ app.whenReady().then(async () => {
     entry !== 'stream' || closeWater[index+1] === 'body'),
     'Closer zoom draws line-only streams beneath filled water bodies');
   const localLandUse = await landUsePixels();
-  for (const layer of ['schools','universities','hospitals']) assert.ok(localLandUse[layer] > 0,layer + ' render locally');
+  for (const layer of ['schools','commercial','hospitals']) assert.ok(localLandUse[layer] > 0,layer + ' render locally');
   await toggleLayer('Land-use colors');
   const hiddenLandUse = await landUsePixels();
-  for (const layer of ['schools','universities','hospitals']) assert.equal(hiddenLandUse[layer],0);
+  for (const layer of ['schools','commercial','hospitals']) assert.equal(hiddenLandUse[layer],0);
   await toggleLayer('Land-use colors');
   await waitForTileReads();
   const restoredLandUse = await landUsePixels();
-  for (const layer of ['schools','universities','hospitals']) {
+  for (const layer of ['schools','commercial','hospitals']) {
     assert.ok(restoredLandUse[layer] > 0,layer + ' return when the land-use layer is restored');
   }
   for (const name of ['Roads','Buildings','Terrain relief','Water','Parks and woodland']) {
@@ -446,6 +563,7 @@ app.whenReady().then(async () => {
     if (name === 'Buildings') assert.ok(restored.buildings > 0);
     if (name === 'Roads') assert.ok(restored.outskirtsRoads > 0);
   }
+  await toggleLayer('County borders');
   await toggleLayer('County borders');
   await toggleLayer('ZIP Code areas');
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -503,6 +621,20 @@ app.whenReady().then(async () => {
     document.querySelector('.map').classList.contains('placing') &&
     ![...document.querySelectorAll('section[aria-label=Build] button')].some(button => button.textContent === 'Place on map')
   `),'The Track tab enables placement automatically');
+  await run(`(() => {
+    const ctx = document.querySelector('.map').getContext('2d');
+    const arc = ctx.arc;
+    window.hoverDots = [];
+    ctx.arc = function (x,y,radius,...args) {
+      if (this.globalAlpha === .5) window.hoverDots.push(radius);
+      return arc.call(this,x,y,radius,...args);
+    };
+    window.restoreHoverProbe = () => { ctx.arc = arc; };
+  })()`);
+  await mapMove(303,300);
+  const hoverDots = await run('new Promise(resolve => requestAnimationFrame(() => resolve(window.hoverDots)))');
+  assert.ok(hoverDots.includes(5),'A larger translucent dot appears before clicking a snapped track end');
+  await run('window.restoreHoverProbe()');
   await mapClick(303,300);
   await mapMove(303,305);
   const tight = await run(`(() => {
@@ -521,10 +653,55 @@ app.whenReady().then(async () => {
     /^\\d+\\.\\d+ km$/.test(document.querySelector('.track-readout').textContent)
   `),'The straight preview shows only length and uses the normal color');
   await mapClick(572,300);
+  const constructionShortcut = (redo = false) => run(`window.dispatchEvent(new KeyboardEvent('keydown',{
+    key:${redo ? "'Z'" : "'z'"},ctrlKey:true,shiftKey:${redo},cancelable:true,
+  }))`);
   assert.ok(await run(`
     document.querySelector('.track-readout').hidden &&
     document.querySelector('.placement').textContent.includes('start point')
   `),'Finishing a track immediately readies the next placement');
+  await mapClick(303,300);
+  await mapClick(572,300);
+  assert.match(await run("document.querySelector('#notice').textContent"),/Tracks overlap at the same elevation/);
+  await constructionShortcut();
+  assert.match(await run("document.querySelector('#notice').textContent"),/change undone/);
+  await constructionShortcut(true);
+  assert.match(await run("document.querySelector('#notice').textContent"),/change redone/);
+  await constructionShortcut();
+  await field('Parallel tracks','6',tool('Build'));
+  await mapClick(360,400);
+  await mapClick(570,400);
+  await field('Parallel tracks','1',tool('Build'));
+  await mapClick(690,400);
+  await mapClick(570,400);
+  assert.ok(await run(`[...document.querySelectorAll('section[aria-label=Build] h3')]
+    .some(heading => heading.textContent === 'End connections')`));
+  await field('New track 1','5',tool('Build'));
+  await click('Place track',tool('Build'));
+  assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
+  await constructionShortcut();
+  await field('Parallel tracks','2',tool('Build'));
+  await mapClick(690,400);
+  await mapClick(570,400);
+  assert.equal(await run(`[...document.querySelectorAll('section[aria-label=Build] option')]
+    .filter(option => /^Tracks /.test(option.textContent)).map(option => option.textContent).join(',')`),
+    'Tracks 1–2,Tracks 2–3,Tracks 3–4,Tracks 4–5,Tracks 5–6');
+  await field('Track pair','1',tool('Build'));
+  await click('Place track',tool('Build'));
+  assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
+  await constructionShortcut();
+  await field('Parallel tracks','3',tool('Build'));
+  await mapClick(690,400);
+  await mapClick(570,400);
+  assert.equal(await run(`[...document.querySelectorAll('section[aria-label=Build] option')]
+    .filter(option => /^Tracks /.test(option.textContent)).map(option => option.textContent).join(',')`),
+    'Tracks 1–3,Tracks 2–4,Tracks 3–5,Tracks 4–6');
+  await field('Track group','2',tool('Build'));
+  await click('Place track',tool('Build'));
+  assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
+  await constructionShortcut();
+  await constructionShortcut();
+  await field('Parallel tracks','1',tool('Build'));
   await mapClick(460,340);
   await mapMove(520,340);
   assert.ok(await run("!document.querySelector('.track-readout').hidden"));
@@ -539,6 +716,7 @@ app.whenReady().then(async () => {
     const canvas = document.querySelector('.map');
     const ctx = canvas.getContext('2d');
     const stroke = ctx.stroke;
+    const drawImage = ctx.drawImage;
     const project = document.querySelector('section[aria-label=Build] select');
     const otherProject = project.value;
     const originalProject = project.options[1].value;
@@ -546,6 +724,10 @@ app.whenReady().then(async () => {
     ctx.stroke = function (...args) {
       if (this.strokeStyle === '#ffffff') strokes.push(this.globalAlpha);
       return stroke.apply(this,args);
+    };
+    ctx.drawImage = function (...args) {
+      if (this.globalAlpha < 1) strokes.push(this.globalAlpha);
+      return drawImage.apply(this,args);
     };
     try {
       return [otherProject,originalProject,otherProject,originalProject].map(id => {
@@ -556,6 +738,7 @@ app.whenReady().then(async () => {
       });
     } finally {
       ctx.stroke = stroke;
+      ctx.drawImage = drawImage;
     }
   })()`);
   assert.deepEqual(projectStrokes,[[.35],[1],[.35],[1]],'Changing projects dims and restores the previous project track');
@@ -564,12 +747,78 @@ app.whenReady().then(async () => {
   await click('Projects','.toolbar');
   await click('All projects',tool('Projects'));
   await click('Details',tool('Projects'));
+  const draftItems = () => run("document.querySelectorAll('section[aria-label=Projects] .entry').length");
+  assert.equal(await draftItems(),3);
+  await click('Remove',tool('Projects'));
+  assert.equal(await draftItems(),2);
+  await constructionShortcut();
+  assert.equal(await draftItems(),3);
+  await constructionShortcut(true);
+  assert.equal(await draftItems(),2);
+  await constructionShortcut();
+  const balanceBeforeConstruction = await run("document.querySelector('#budget').textContent");
   await click('Build project',tool('Projects'));
   assert.match(await run("document.querySelector('#notice').textContent"), /Project built/);
+  const balanceAfterConstruction = await run("document.querySelector('#budget').textContent");
+  await constructionShortcut();
+  assert.equal(await draftItems(),3);
+  assert.equal(await run("document.querySelector('#budget').textContent"),balanceBeforeConstruction);
+  await constructionShortcut(true);
+  assert.equal(await run("document.querySelector('#budget').textContent"),balanceAfterConstruction);
   await click('Trains','.toolbar');
   await click('Buy',tool('Trains')+' .entry');
   await click('Routes','.toolbar');
   await click('Create route',tool('Routes'));
+  const branchGroupOptions = () => run(`(() => {
+    const group = document.querySelector('.route-group-select');
+    return {options:[...group.options].map(option => option.text),selected:group.selectedOptions[0].text};
+  })()`);
+  assert.deepEqual(await branchGroupOptions(),{
+    options:['No branch group','Create branch group'],selected:'No branch group',
+  });
+  assert.ok(await toolFits('Routes'),'The route identity form fits when opened');
+  assert.ok(await run(`[...document.querySelectorAll('section[aria-label=Routes] select, section[aria-label=Routes] input[type=text]')]
+    .every(control => {
+      const style = getComputedStyle(control);
+      return parseFloat(style.paddingTop) < 4 && style.borderRadius === '6px';
+    })`),'Route dropdowns and text boxes use compact rounded styling');
+  await field('Branch group','create',tool('Routes'));
+  await field('Branch group name','North Corridor',tool('Routes'));
+  assert.ok(await toolFits('Routes'),'The route editor fits with the new group name field');
+  const palette = await run(`(() => {
+    const grid = document.querySelector('.route-palette');
+    const swatches = [...grid.querySelectorAll('.route-swatch')];
+    const custom = grid.querySelector('.route-custom-color');
+    const picker = grid.querySelector('input[type=color]');
+    const icon = custom.querySelector('svg');
+    const center = element => {
+      const {x,y,width,height} = element.getBoundingClientRect();
+      return [x+width/2,y+height/2];
+    };
+    const centeredBlackIcon = getComputedStyle(icon).fill === 'rgb(0, 0, 0)' &&
+      center(icon).every((coordinate,index) => Math.abs(coordinate-center(custom)[index]) < 1);
+    const rows = [...new Set([...swatches,custom].map(button => button.getBoundingClientRect().top))];
+    const white = swatches.find(button => button.getAttribute('aria-label') === 'White (#FFFFFF)');
+    const whitePaint = getComputedStyle(white).backgroundColor;
+    white.click();
+    const presetSelected = white.getAttribute('aria-pressed') === 'true' && picker.value === '#ffffff';
+    let pickerOpened = false;
+    picker.showPicker = () => { pickerOpened = true; };
+    custom.click();
+    picker.value = '#123456';
+    picker.dispatchEvent(new Event('input'));
+    return {
+      rowSizes:rows.map(top => [...swatches,custom].filter(button => button.getBoundingClientRect().top === top).length),
+      distinctColors:new Set(swatches.map(button => getComputedStyle(button).backgroundColor)).size,
+      customAtEnd:grid.lastElementChild.contains(custom),
+      whitePaint,presetSelected,pickerOpened,centeredBlackIcon,
+      customSelected:custom.getAttribute('aria-pressed') === 'true' && white.getAttribute('aria-pressed') === 'false',
+    };
+  })()`);
+  assert.deepEqual(palette,{
+    rowSizes:[8,8,8,8],distinctColors:31,customAtEnd:true,whitePaint:'rgb(255, 255, 255)',
+    presetSelected:true,pickerOpened:true,centeredBlackIcon:true,customSelected:true,
+  });
   await field('Route name','Main Line',tool('Routes'));
   await field('Symbol text','A',tool('Routes'));
   await field('Symbol shape','Diamond',tool('Routes'));
@@ -584,6 +833,23 @@ app.whenReady().then(async () => {
   await field('Trainset',train,tool('Routes'));
   await click('Save route',tool('Routes'));
   assert.match(await run("document.querySelector('#notice').textContent"), /Route saved/);
+  await click('Create route',tool('Routes'));
+  assert.deepEqual(await branchGroupOptions(),{
+    options:['No branch group','Create branch group','North Corridor'],selected:'No branch group',
+  });
+  await field('Branch group','group:North Corridor',tool('Routes'));
+  assert.equal((await branchGroupOptions()).selected,'North Corridor');
+  assert.ok(await run(`(() => {
+    const section = document.querySelector('.route-custom-colors');
+    const swatch = section.querySelector('button[aria-label="Custom color #123456"]');
+    swatch.click();
+    return section.previousElementSibling.classList.contains('route-palette') &&
+      section.querySelector('small').textContent === 'Custom colors' &&
+      swatch.getAttribute('aria-pressed') === 'true' &&
+      document.querySelector('.route-custom-slot input').value === '#123456';
+  })()`),'The new route can reuse the saved custom swatch beneath the presets');
+  assert.ok(await toolFits('Routes'),'The palette with saved colors fits without scrolling');
+  await click('All routes',tool('Routes'));
   await click('Map','.toolbar');
   await run("document.querySelector('section[aria-label=Map] input').click()");
   await run("[...document.querySelectorAll('section[aria-label=Map] label')].find(label => label.textContent.trim() === 'Terrain relief').querySelector('input').click()");
@@ -591,6 +857,20 @@ app.whenReady().then(async () => {
   await click('Settings','.toolbar');
   await click('Create autosave now',tool('Settings'));
   await waitFor('section[aria-label=Settings] .entry');
+  assert.deepEqual(await run(`[...document.querySelectorAll('section[aria-label=Settings] .content > .map-credit:last-child a')]
+    .map(link => link.href)`),[
+    'https://www.openstreetmap.org/copyright',
+    'https://catalog.data.gov/dataset/fs-national-forests-dataset-us-forest-service-proclaimed-forests',
+    'https://www.geonames.org/',
+  ]);
+  assert.equal((await store.load(1)).routes.length,0,'The test route has not been saved manually');
+  const reloaded = once(web,'did-finish-load',{signal:AbortSignal.timeout(10000)});
+  await writeFile(reloadSignal,'desktop smoke reload');
+  await reloaded;
+  await waitFor('#viewport');
+  await click('Routes','.toolbar');
+  assert.match(await run("document.querySelector('section[aria-label=Routes]').textContent"),/Main Line/);
+  assert.equal((await store.load(1)).routes.length,0,'The reload checkpoint leaves the manual save intact');
   await click('Home','.toolbar');
   await waitFor('.slots');
   const saved = await store.load(1);
@@ -600,6 +880,9 @@ app.whenReady().then(async () => {
   assert.equal(saved.fleet.length,1);
   assert.equal(saved.routes[0].name,'Main Line');
   assert.equal(saved.routes[0].shape,'Diamond');
+  assert.equal(saved.routes[0].color,'#123456');
+  assert.equal(saved.routes[0].group,'North Corridor');
+  assert.deepEqual(saved.colors,['#123456']);
   assert.equal(saved.layers.tracks,false);
   assert.equal(saved.layers.terrain,false);
   assert.equal(saved.layers.landUse,false);
@@ -611,7 +894,7 @@ app.whenReady().then(async () => {
     const ctx = document.createElement('canvas').getContext('2d');
     let center;
     function repaint() {
-      drawBasemap(ctx,{center,zoom:.5},120,100,{terrain:false,cities:false},repaint);
+      drawBasemap(ctx,{center,zoom:.5},120,100,{terrain:false,cities:false,counties:false},repaint);
     }
     window.testMapViewport = point => { center = point; repaint(); };
   })()`);
@@ -642,6 +925,33 @@ app.whenReady().then(async () => {
   await checkTileReads(chicago,'chicago');
   await checkTileReads({lat:34.0522,lon:-118.2437},'los-angeles');
   await checkTileReads(chicago,'chicago');
+  const boulevard = await run(`(async () => {
+    const {drawBasemap} = await import('./basemap.js');
+    const ctx = new OffscreenCanvas(120,100).getContext('2d');
+    const camera = {center:{lat:38.9025892,lon:-77.039},zoom:.6};
+    const layers = {terrain:false,cities:false,landUse:false,buildings:false,green:false,water:false};
+    const asphalt = [72,95,112,255];
+    const matches = pixel => asphalt.every((channel,index) => pixel[index] === channel);
+    const paint = (roads,view = camera) => {
+      ctx.clearRect(0,0,120,100);
+      drawBasemap(ctx,view,120,100,{...layers,roads},() => {});
+      return Array.from({length:11},(_,index) => matches(ctx.getImageData(60,45+index,1,1).data));
+    };
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const slice = paint(true);
+      if (slice.some(Boolean)) {
+        const widths = [.17,.19].map(zoom => paint(true,{center:{lat:38.9025329,lon:-77.039},zoom})
+          .filter(Boolean).length);
+        return {slice,hidden:paint(false),widths};
+      }
+      await new Promise(resolve => setTimeout(resolve,30));
+    }
+    return {slice:[],hidden:[]};
+  })()`);
+  assert.deepEqual(boulevard.slice,Array(11).fill(true),'Parallel K Street carriageways form a continuous surface');
+  assert.ok(boulevard.hidden.every(value => !value),'The Roads toggle hides the close-up road surface');
+  assert.ok(boulevard.widths.every(width => width > 0) && Math.abs(boulevard.widths[0]-boulevard.widths[1]) <= 2,
+    'Roads keep the same color and scale smoothly across the old style cutoff');
   assert.ok(maxActiveReads <= 6,'Map reads are concurrency limited');
   assert.deepEqual(errors,[]);
   console.log('Electron smoke test passed');

@@ -10,6 +10,10 @@ async function start() {
   ipcMain.handle('save:load', (_event, slot, kind) => store.load(slot, kind));
   ipcMain.handle('save:write', (_event, slot, world, kind) => store.save(slot, world, kind));
   ipcMain.handle('map:tile', (_event,bundle,id) => readMapTile(bundle,id));
+  if (!app.isPackaged) {
+    const { enableDevReload } = require('./dev-reload.cjs');
+    enableDevReload(ipcMain, () => window, join(__dirname, '..', '.railway-reload'));
+  }
 
   function openWindow() {
     window = new BrowserWindow({
@@ -24,6 +28,7 @@ async function start() {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        additionalArguments: app.isPackaged ? [] : ['--railway-dev-reload'],
       },
     });
     window.webContents.setWindowOpenHandler(({ url }) => {

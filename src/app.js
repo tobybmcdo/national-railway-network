@@ -1,5 +1,5 @@
 import { buildProject, buyTrain, catalog, cities, newWorld, pathLength, projectCost } from './railway.js';
-import { closestEndpoint, createProjection, mercator, geographic, stationGeometry, trackCurvePercent, trackSectionGeometry } from './geometry.js';
+import { closestEndpoint, createProjection, mercator, geographic, overlapsTrackAtSameElevation, stationGeometry, trackCurvePercent, trackLaneMapping, trackSectionGeometry } from './geometry.js';
 import { compileServices, getActiveTrains, servicePeriods, validateRoute } from './simulation.js';
 import { drawMap, layerOptions } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
@@ -11,6 +11,16 @@ const notice = document.querySelector('#notice');
 const saves = window.railwaySaves;
 const money = new Intl.NumberFormat('en-US', { style:'currency', currency:'USD', maximumFractionDigits:0 });
 const speeds = [0,1,5,20];
+const routeColorPresets = [
+  ['Signal Red','#d62f3a'], ['Coral','#fa7167'], ['Burnt Orange','#b84c18'], ['Tangerine','#f28b24'],
+  ['Amber','#ffc145'], ['Mustard','#a68416'], ['Chartreuse','#b8d94b'], ['Leaf Green','#429a35'],
+  ['Forest Green','#196441'], ['Mint','#69ddb2'], ['Jade','#008c73'], ['Deep Teal','#006a78'],
+  ['Turquoise','#24c8d2'], ['Sky Blue','#67b9f5'], ['Azure','#207dcf'], ['Royal Blue','#344dbd'],
+  ['Navy','#243264'], ['Periwinkle','#9298f3'], ['Violet','#7844ba'], ['Plum','#69265d'],
+  ['Magenta','#bd3594'], ['Rose Pink','#f18aba'], ['Slate','#647287'], ['White','#ffffff'],
+  ['Black','#000000'], ['Grey','#808080'], ['Red','#ff0000'], ['Orange','#ff8000'],
+  ['Yellow','#ffff00'], ['Green','#00c000'], ['Blue','#0000ff'],
+];
 const tools = ['Projects','Build','Trains','Stations','Routes','Population','Metrics','Finances','Map','Settings','Help'];
 const windows = new Map();
 let slots = [];
@@ -19,7 +29,10 @@ let schedules = [];
 let speed = 0;
 let placement = null;
 let preview = null;
+let hoveredConnection = null;
 let selectedProject;
+const buildUndo = [];
+const buildRedo = [];
 let zIndex = 0;
 let noticeTimer;
 let loading = false;
@@ -98,7 +111,7 @@ async function home() {
     const entry = slots[index];
     card.append(element('strong',{},`Save ${entry.id}`),small(entry.world?.name ?? (entry.error ? 'Unable to open' : 'Empty slot')));
   });
-  const backdrop = element('canvas',{class:'home-map','aria-hidden':'true'});
+  const backdrop = element('img',{class:'home-map',src:'./basemap/home-map.png',alt:''});
   app.replaceChildren(element('section',{class:'launch home'},
     backdrop,
     element('h1',{},'National Railway Network'),
@@ -111,17 +124,6 @@ async function home() {
         action('Settings',showStartSettings),
         action('Tutorial',showTutorial)),
       div('slots',cards)))));
-  function drawBackdrop() {
-    if (!backdrop.isConnected) return;
-    const zoom = Math.min(backdrop.clientWidth/2900000,backdrop.clientHeight/3400000);
-    drawMap(backdrop,{center:{lat:37.8,lon:-78.5},zoom},null,{repaint:drawBackdrop});
-  }
-  drawBackdrop();
-  const resize = new ResizeObserver(() => {
-    if (backdrop.isConnected) drawBackdrop();
-    else resize.disconnect();
-  });
-  resize.observe(backdrop);
 }
 function showStartSettings() {
   const appearance = select([['standard','Standard'],['contrast','High contrast']],localStorage.getItem('appearance') ?? 'standard');
@@ -194,16 +196,19 @@ function showUS(schedule = repaint) {
   camera = {center:{lat:38.8,lon:-96},zoom:overviewZoom()};
   schedule();
 }
-function startWorld(id, value) {
+function startWorld(id, value, view) {
   slot = id;
   world = value;
   speed = 0;
   placement = null;
   preview = null;
+  hoveredConnection = null;
   selectedProject = world.projects[0]?.id;
+  buildUndo.length = 0;
+  buildRedo.length = 0;
   toolResize.disconnect();
   windows.clear();
-  camera = { center:world.city,zoom:.024 };
+  camera = view ?? { center:world.city,zoom:.024 };
   schedules = compileServices(world);
   document.documentElement.dataset.theme = world.theme ?? localStorage.getItem('appearance') ?? 'standard';
   canvas = element('canvas',{class:'map','aria-label':'Rail network map'});
@@ -233,16 +238,10 @@ function startWorld(id, value) {
     : element('button',{type:'button','aria-disabled':'true',title:'Coming soon'},name)));
   const status = div('statusbar',
     div('row',element('strong',{},world.name),budget),
-    element('small',{class:'map-credit'},
-      element('a',{href:'https://www.openstreetmap.org/copyright',target:'_blank',rel:'noopener'},'© OpenStreetMap contributors'),
-      ' · Terrain: USGS 3DEP · Public lands: NPS, ',
-      element('a',{href:'https://catalog.data.gov/dataset/fs-national-forests-dataset-us-forest-service-proclaimed-forests',target:'_blank',rel:'noopener'},'U.S. Forest Service'),
-      ' · Names: ',
-      element('a',{href:'https://www.geonames.org/',target:'_blank',rel:'noopener'},'GeoNames')),
     div('row',clock,speedButtons));
   app.replaceChildren(div('game',toolbar,viewport,status));
   bindMap();
-  if (world.stations.length || world.tracks.length || world.projects.some(project => project.items.length)) repaint();
+  if (view || world.stations.length || world.tracks.length || world.projects.some(project => project.items.length)) repaint();
   else showUS();
 }
 function updateStatus() {
@@ -274,7 +273,8 @@ function repaint() {
   }
   drawMap(canvas,camera,world,{
     repaint,
-    drafts:activeDraft()?.items,preview,anchor:placement?.start?.point,
+    drafts:activeDraft()?.items,preview,anchor:placement?.start?.laneMap ? undefined : placement?.start?.point,
+    laneConnections:[placement?.start,placement?.end,hoveredConnection].filter(snap => snap?.laneMap),
     inactiveDrafts:windows.has('Build')
       ? world.projects.flatMap(project => project.id === selectedProject ? [] : project.items)
       : [],
@@ -311,16 +311,20 @@ function bindMap() {
     return createProjection(camera.center,camera.zoom,canvas.clientWidth,canvas.clientHeight).unproject(point);
   }
   function updatePreview(point) {
-    if (!placement) return;
+    if (!placement || placement.end) return;
     const position = mapPosition(point);
     if (placement.kind === 'station') {
       preview = {...placement,points:stationGeometry(position,placement.length,placement.heading)};
-    } else if (placement.start) {
-      const end = snapped(position);
-      if (samePoint(placement.start.point,end.point)) clearPreview();
+    } else {
+      const {start,lanes} = placement;
+      const target = snapped(position);
+      if (start && samePoint(start.point,target.point)) clearPreview();
       else {
-        preview = {...placement,...trackSectionGeometry(placement.start,end,placement.lanes)};
-        showTrackReadout(point);
+        hoveredConnection = target.item ? {...target,laneMap:trackLaneMapping(target,lanes,!start)} : null;
+        if (start) {
+          preview = {...placement,...trackSectionGeometry(start,target,lanes)};
+          showTrackReadout(point);
+        }
       }
     }
     queueRepaint();
@@ -343,7 +347,7 @@ function bindMap() {
       const dy = point.y-down.y;
       if (down.moving || Math.hypot(dx,dy)>4) {
         down.moving = true;
-        clearPreview();
+        if (!placement?.end) clearPreview();
         camera.center = geographic({x:down.center.x-dx/camera.zoom,y:down.center.y+dy/camera.zoom});
         queueRepaint();
       }
@@ -356,6 +360,7 @@ function bindMap() {
     down = null;
   });
   function hidePreview() {
+    if (placement?.end) return;
     clearPreview();
     queueRepaint();
   }
@@ -382,7 +387,7 @@ function snapped(point) {
   const items = [...world.stations,...world.tracks,...(activeDraft()?.items ?? [])];
   const candidates = items.filter(item => item.track === placement.track);
   const radius = Math.min(100,12/camera.zoom*Math.cos(point.lat*Math.PI/180));
-  return closestEndpoint(point,candidates,radius) ?? {point};
+  return closestEndpoint(point,candidates,radius,placement.lanes) ?? {point};
 }
 function startPlacement(data) {
   placement = data;
@@ -394,6 +399,7 @@ function updatePlacement() {
   hint.hidden = !placement;
   if (placement) {
     const message = placement.kind === 'station' ? 'Click the map to place the station.'
+      : placement.end ? 'Choose the track connections in Build.'
       : placement.start ? 'Click the track end point.' : 'Click the track start point.';
     const cancel = placement.kind === 'station' || placement.start ? action('Cancel',cancelPlacement) : null;
     hint.replaceChildren(div('row',message,cancel));
@@ -402,42 +408,148 @@ function updatePlacement() {
 }
 function clearPreview() {
   preview = null;
+  hoveredConnection = null;
   trackReadout.hidden = true;
 }
 function cancelPlacement() {
-  if (placement?.kind === 'track') delete placement.start;
-  else placement = null;
+  const hadConnection = placement?.start?.laneMap || placement?.end?.laneMap;
+  if (placement?.kind === 'track') {
+    delete placement.start;
+    delete placement.end;
+  } else placement = null;
   clearPreview();
   if (world) updatePlacement();
+  if (hadConnection) refresh('Build');
 }
 function place(point) {
-  const {start,...data} = placement;
-  if (data.kind === 'track' && !start) {
-    placement.start = snapped(point);
-    updatePlacement();
+  if (placement.kind === 'station') {
+    finishPlacement({points:stationGeometry(point,placement.length,placement.heading)});
     return;
   }
-  let geometry;
-  if (data.kind === 'station') geometry = {points:stationGeometry(point,data.length,data.heading)};
-  else {
-    const end = snapped(point);
-    if (samePoint(start.point,end.point)) throw new Error('Choose two different points.');
-    geometry = trackSectionGeometry(start,end,data.lanes);
+  if (placement.end) return;
+  const end = snapped(point);
+  const {start,lanes} = placement;
+  if (!start) {
+    hoveredConnection = null;
+    if (needsLaneMapping(end,lanes)) end.laneMap = trackLaneMapping(end,lanes,true);
+    placement.start = end;
+    updatePlacement();
+    if (end.laneMap) refresh('Build');
+    return;
   }
-  const project = activeDraft() ?? createProject();
-  project.items.push({...data,id:crypto.randomUUID(),...geometry});
+  if (samePoint(start.point,end.point)) throw new Error('Choose two different points.');
+  if (needsLaneMapping(end,lanes)) {
+    end.laneMap = trackLaneMapping(end,lanes,false);
+  }
+  if (end.item?.lanes > 1) {
+    hoveredConnection = null;
+    placement.end = end;
+    preview = {kind:'track',lanes,...trackSectionGeometry(start,end,lanes)};
+    trackReadout.hidden = true;
+    updatePlacement();
+    refresh('Build');
+    return;
+  }
+  finishTrack(end);
+}
+function needsLaneMapping(snap,lanes) {
+  return !!snap?.item && (snap.item.lanes > 1 || lanes > 1);
+}
+function finishTrack(end) {
+  const {start,lanes} = placement;
+  for (const snap of [start,end]) {
+    if (snap.laneMap && new Set(snap.laneMap).size < Math.min(lanes,snap.item.lanes)) {
+      throw new Error('Connect to every available track before placing this section.');
+    }
+  }
+  const geometry = trackSectionGeometry(start,end,lanes);
+  if (start.laneMap || end.laneMap) {
+    const selectedLanes = snap => snap.laneMap
+      ? {itemId:snap.itemId,atStart:snap.atStart,lanes:snap.laneMap.slice()}
+      : null;
+    geometry.laneConnection = {start:selectedLanes(start),end:selectedLanes(end)};
+  }
+  finishPlacement(geometry);
+}
+function finishPlacement(geometry) {
+  const {start,end,...data} = placement;
+  const item = {...data,id:crypto.randomUUID(),...geometry};
+  const overlap = item.kind === 'track' && overlapsTrackAtSameElevation(item,[
+    ...world.tracks,...world.stations,...world.projects.flatMap(project => project.items),
+  ]);
+  const project = editConstruction(() => {
+    const draft = activeDraft() ?? createProject();
+    updateDraftItems(draft,[...draft.items,item]);
+    return draft;
+  });
   cancelPlacement();
   refresh('Build');
   refresh('Projects');
-  tell(`Added to ${project.name}.`);
+  tell(overlap ? `Added to ${project.name}. Tracks overlap at the same elevation.` : `Added to ${project.name}.`);
 }
 function createProject(name = `Project ${world.projects.length+1}`) {
   const project = {id:crypto.randomUUID(),name,items:[]};
-  world.projects.push(project);
+  world.projects = [...world.projects,project];
   selectedProject = project.id;
   return project;
 }
+function updateDraftItems(project,items) {
+  world.projects = world.projects.map(draft => draft === project ? {...draft,items} : draft);
+}
 function refresh(name) { windows.get(name)?.render(); }
+
+function constructionSnapshot() {
+  return {
+    projects:world.projects,tracks:world.tracks.slice(),stations:world.stations.slice(),
+    selectedProject,projectId:windows.get('Projects')?.state.projectId,
+  };
+}
+function editConstruction(edit) {
+  const before = constructionSnapshot();
+  const balance = world.budget;
+  const result = edit();
+  buildUndo.push({before,after:constructionSnapshot(),cost:balance-world.budget});
+  buildRedo.length = 0;
+  return result;
+}
+function restoreConstruction(redo) {
+  const from = redo ? buildRedo : buildUndo;
+  const to = redo ? buildUndo : buildRedo;
+  const change = from.at(-1);
+  if (!change) return;
+  const snapshot = redo ? change.after : change.before;
+  const budget = world.budget + (redo ? -change.cost : change.cost);
+  if (budget < 0) {
+    tell('Insufficient funds to redo construction.');
+    return;
+  }
+  if (change.cost) {
+    try {
+      schedules = compileServices({...world,tracks:snapshot.tracks,stations:snapshot.stations});
+    } catch {
+      tell('Undo would break a saved route.');
+      return;
+    }
+    world.tracks = snapshot.tracks.slice();
+    world.stations = snapshot.stations.slice();
+  }
+  world.projects = snapshot.projects;
+  world.budget = budget;
+  selectedProject = snapshot.selectedProject;
+  const projects = windows.get('Projects')?.state;
+  if (projects) {
+    const previous = redo ? change.before : change.after;
+    if (projects.projectId === previous.projectId || !world.projects.some(project => project.id === projects.projectId)) {
+      projects.projectId = snapshot.projectId;
+    }
+    projects.confirmDiscard = null;
+  }
+  from.pop();
+  to.push(change);
+  cancelPlacement();
+  for (const tool of ['Build','Projects','Stations','Routes']) refresh(tool);
+  tell(redo ? 'Construction change redone.' : 'Construction change undone.');
+}
 
 const renderers = { Build:buildView,Projects:projectView,Trains:trainView,Stations:stationView,Routes:routeView,Map:mapView,Settings:settingsView };
 let cancelToolDrag;
@@ -473,8 +585,18 @@ function limitToolResize() {
     panel.style.maxHeight = bottom-rect.y+'px';
   });
 }
-const toolResize = new ResizeObserver(() => {
+function updateToolColumns(panel) {
+  const content = panel.querySelector('.content');
+  panel.classList.remove('compact-fields');
+  if (content.querySelector('.fields') && content.scrollHeight > content.clientHeight) {
+    panel.classList.add('compact-fields');
+  }
+}
+const toolResize = new ResizeObserver(entries => {
   if (windows.size) limitToolResize();
+  for (const {target} of entries) {
+    if (target.isConnected) updateToolColumns(target);
+  }
 });
 function closeTool(name) {
   const {panel} = windows.get(name);
@@ -498,6 +620,58 @@ function fitTool(panel, occupied, bounds, preferred) {
   positionTool(panel,position);
   return position;
 }
+function fitToolContent(panel,compact = false) {
+  const content = panel.querySelector('.content');
+  updateToolColumns(panel);
+  if (!compact && content.scrollHeight <= content.clientHeight && content.scrollWidth <= content.clientWidth) return;
+  const bounds = toolBounds();
+  const current = toolRect(panel);
+  const style = getComputedStyle(panel);
+  const minWidth = parseFloat(style.minWidth);
+  const minHeight = parseFloat(style.minHeight);
+  const occupied = [...windows.values()].filter(other => other.panel !== panel).map(other => toolRect(other.panel));
+  const edges = [0,bounds.width,...occupied.flatMap(rect => [rect.x-toolGap,rect.x+rect.width+toolGap])]
+    .filter(edge => edge >= 0 && edge <= bounds.width);
+  const widths = [...new Set([current.width,...edges.flatMap(left => edges.map(right => right-left))])]
+    .filter(width => width >= minWidth && width <= bounds.width)
+    .sort((a,b) => Math.abs(a-current.width)-Math.abs(b-current.width));
+  const {width,maxWidth} = panel.style;
+  panel.style.maxWidth = bounds.width+'px';
+  content.style.flex = 'none';
+  let position;
+  let neededHeight = current.height;
+  for (const columns of content.querySelector('.fields') ? [1,2] : [1]) {
+    panel.classList.toggle('compact-fields',columns === 2);
+    for (const candidate of widths) {
+      panel.style.width = candidate+'px';
+      const height = Math.max(minHeight,Math.ceil(content.getBoundingClientRect().height +
+        panel.firstElementChild.getBoundingClientRect().height + panel.offsetHeight-panel.clientHeight));
+      if (candidate === current.width) neededHeight = height;
+      const preferred = {...current,width:candidate,height:compact ? height : Math.max(current.height,height)};
+      const minimum = {width:candidate,height};
+      if (content.scrollWidth <= content.clientWidth) {
+        position = findToolPosition(preferred,minimum,occupied,bounds);
+        if (position) break;
+      }
+    }
+    if (position) break;
+  }
+  content.style.flex = '';
+  panel.style.width = width;
+  panel.style.maxWidth = maxWidth;
+  // Keep overflowing content scrollable if the viewport cannot fit it at any width.
+  position ??= findToolPosition({...current,height:Math.max(current.height,neededHeight)},
+    {width:current.width,height:minHeight},occupied,bounds);
+  if (position) {
+    panel.style.maxWidth = bounds.width+'px';
+    panel.style.maxHeight = bounds.height+'px';
+    panel.style.width = position.width+'px';
+    panel.style.height = position.height+'px';
+    positionTool(panel,position);
+    limitToolResize();
+  }
+  updateToolColumns(panel);
+}
 function reflowTools() {
   cancelToolDrag?.();
   if (!windows.size) return;
@@ -516,6 +690,7 @@ function reflowTools() {
   }
   overflow.forEach(closeTool);
   limitToolResize();
+  for (const {panel} of windows.values()) fitToolContent(panel);
   if (overflow.length) tell('Some tools closed because the window is too small.');
 }
 function openTool(name) {
@@ -527,7 +702,14 @@ function openTool(name) {
   const content = div('content stack');
   const panel = element('section',{class:'tool','aria-label':name});
   const state = {};
-  const render = () => content.replaceChildren(...renderers[name](state,render));
+  let fittedHeight;
+  const render = () => {
+    content.replaceChildren(...renderers[name](state,render).filter(child => child != null));
+    if (!panel.isConnected) return;
+    const compact = fittedHeight == null || fittedHeight === panel.offsetHeight;
+    fitToolContent(panel,compact);
+    if (compact) fittedHeight = panel.offsetHeight;
+  };
   let settleAnimation;
   const settle = (target, fallback) => {
     const before = toolRect(panel);
@@ -546,14 +728,8 @@ function openTool(name) {
       {transformOrigin:'top left',transform:'none'},
     ],{duration:170,easing:'ease-out'});
   };
-  const snap = side => {
-    const current = toolRect(panel);
-    settle({x:side === 'left' ? 16 : viewport.clientWidth-current.width-16,y:16},current);
-  };
-  const header = element('header',{},element('h2',{},name),div('row',
-    action('Left',() => snap('left'),{title:'Snap left'}),
-    action('Right',() => snap('right'),{title:'Snap right'}),
-    action('×',() => closeTool(name),{label:`Close ${name}`})));
+  const header = element('header',{},element('h2',{},name),
+    action('×',() => closeTool(name),{label:`Close ${name}`}));
   panel.append(header,content);
   panel.style.zIndex = ++zIndex;
   panel.addEventListener('pointerdown',() => { panel.style.zIndex = ++zIndex; });
@@ -592,18 +768,51 @@ function openTool(name) {
   });
   viewport.append(panel);
   const occupied = [...windows.values()].map(({panel}) => toolRect(panel));
-  if (!fitTool(panel,occupied,toolBounds(),toolRect(panel))) {
+  const bounds = toolBounds();
+  const preferred = toolRect(panel);
+  const columns = occupied.map(({x,width}) => ({x,width,y:0,height:bounds.height}));
+  if (!fitTool(panel,columns,bounds,preferred) && !fitTool(panel,occupied,bounds,preferred)) {
     panel.remove();
     tell('Close or move another tool to make room.');
     return;
   }
-  windows.set(name,{panel,render});
+  windows.set(name,{panel,render,state});
   limitToolResize();
   toolResize.observe(panel);
   render();
 }
 function tabs(names, selected, change) {
   return div('tabs',names.map(name => action(name,() => change(name),{active:selected === name})));
+}
+
+function laneConnectionControls(snap,label,atStart) {
+  if (!snap?.laneMap || snap.item.lanes === 1) return null;
+  function updateConnectionPreview() {
+    const {start,end,lanes} = placement;
+    if (end) preview = {kind:'track',lanes,...trackSectionGeometry(start,end,lanes)};
+    repaint();
+  }
+  const lanes = snap.laneMap.length;
+  if (lanes <= snap.item.lanes) {
+    const groups = Array.from({length:snap.item.lanes-lanes+1},(_,index) =>
+      [index,lanes === 1 ? `Existing track ${index+1}` : `Tracks ${index+1}–${index+lanes}`]);
+    const control = select(groups,Math.min(...snap.laneMap));
+    control.addEventListener('change',() => {
+      snap.laneMap = trackLaneMapping(snap,lanes,atStart,Number(control.value));
+      updateConnectionPreview();
+    });
+    return div('stack',title(label),field(lanes === 1 ? 'New track 1' : lanes === 2 ? 'Track pair' : 'Track group',control));
+  }
+  const options = Array.from({length:snap.item.lanes},(_,index) => [index,`Existing track ${index+1}`]);
+  const controls = snap.laneMap.map((target,index) => {
+    const control = select(options,target);
+    control.addEventListener('change',() => {
+      snap.laneMap[index] = Number(control.value);
+      updateConnectionPreview();
+    });
+    return control;
+  });
+  return div('stack',title(label),div('fields',controls.map((control,index) => field(`New track ${index+1}`,control))));
 }
 
 function buildView(state, render) {
@@ -643,16 +852,32 @@ function buildView(state, render) {
     control.addEventListener('input',() => {
       state[key] = control.value;
       if (mode === 'Track') {
-        const start = placement.track === track.value ? placement.start : undefined;
-        startPlacement({...placementSettings(),start});
+        const settings = placementSettings();
+        const sameTrack = placement.track === settings.track;
+        const sameLanes = placement.lanes === settings.lanes;
+        const start = sameTrack ? placement.start : undefined;
+        const end = sameTrack && sameLanes ? placement.end : undefined;
+        if (start?.item && !sameLanes) {
+          if (needsLaneMapping(start,settings.lanes)) start.laneMap = trackLaneMapping(start,settings.lanes,true);
+          else delete start.laneMap;
+        }
+        startPlacement({...settings,start,end});
+        if (end) {
+          preview = {kind:'track',lanes:settings.lanes,...trackSectionGeometry(start,end,settings.lanes)};
+          repaint();
+        }
+        if (!sameTrack || !sameLanes) render();
       }
     });
   }
   if (mode === 'Track' && placement?.kind !== 'track') startPlacement(placementSettings());
   const extra = mode === 'Station'
     ? [field('Station name',name),field('Platforms',platforms),field('Length (m)',length),field('Heading (°)',heading)] : [];
+  const {start,end} = placement ?? {};
   return [options,field('Project',project),div('fields',
     field('Parallel tracks',lanes),field('Track type',track),field('Electrification',power),field('Elevation',elevation),extra),
+    laneConnectionControls(start,'Start connections',true),laneConnectionControls(end,'End connections',false),
+    end ? action('Place track',() => finishTrack(end),{primary:true}) : null,
     mode === 'Station' ? action('Place on map',() => {
       if (!name.value.trim() || !length.value || !length.checkValidity() || !heading.value || !heading.checkValidity()) {
         throw new Error('Enter a name, a station length from 30 to 1,200 m, and a heading from 0 to 359°.');
@@ -674,7 +899,7 @@ function projectView(state, render) {
     })));
   const project = world.projects.find(item => item.id === state.projectId);
   if (!project) return [div('row',field('New project name',name),action('Create',() => {
-    state.projectId = createProject(name.value.trim() || undefined).id;
+    editConstruction(() => { state.projectId = createProject(name.value.trim() || undefined).id; });
     refresh('Build');
     render();
     repaint();
@@ -683,12 +908,19 @@ function projectView(state, render) {
   return [div('row',action('All projects',() => { state.projectId = null; render(); }),title(project.name)),
     ...project.items.map((item,index) => div('entry',div('',element('strong',{},item.name ?? `Track ${index+1}`),
       small(`${item.lanes} track(s) · ${item.elevation}`)),div('row',money.format(costs[index].cost),
-      action('Remove',() => { project.items.splice(index,1); render(); repaint(); })))),
+      action('Remove',() => {
+        editConstruction(() => updateDraftItems(project,project.items.filter((_,itemIndex) => itemIndex !== index)));
+        render();
+        repaint();
+      })))),
     p(`Total ${money.format(costs.reduce((sum,item) => sum+item.cost,0))}`),
     div('row',action('Build project',() => {
-      const paid = buildProject(world,project.id);
-      selectedProject = world.projects[0]?.id;
-      state.projectId = null;
+      const paid = editConstruction(() => {
+        const cost = buildProject(world,project.id);
+        selectedProject = world.projects[0]?.id;
+        state.projectId = null;
+        return cost;
+      });
       refresh('Build');
       refresh('Stations');
       refresh('Routes');
@@ -707,10 +939,12 @@ function projectView(state, render) {
         render();
         return;
       }
-      world.projects = world.projects.filter(item => item.id !== project.id);
-      if (selectedProject === project.id) selectedProject = world.projects[0]?.id;
-      state.projectId = null;
-      state.confirmDiscard = null;
+      editConstruction(() => {
+        world.projects = world.projects.filter(item => item.id !== project.id);
+        if (selectedProject === project.id) selectedProject = world.projects[0]?.id;
+        state.projectId = null;
+        state.confirmDiscard = null;
+      });
       refresh('Build');
       render();
       repaint();
@@ -760,28 +994,105 @@ function stationView() {
     action('Locate',() => { camera = {center:station.points[0],zoom:.18}; repaint(); }));
   });
 }
+function routeColorField(draft) {
+  const picker = input('color',draft.color,{tabindex:-1,'aria-hidden':'true'});
+  const savedColors = [...new Set((world.colors ?? []).map(value => value.toLowerCase()))]
+    .filter(value => !routeColorPresets.some(([,hex]) => hex === value));
+  function swatch(hex,label) {
+    const button = action('',() => choose(hex),{label,title:label});
+    button.className = 'route-swatch';
+    button.style.setProperty('--swatch',hex);
+    return button;
+  }
+  const swatches = routeColorPresets.map(([name,hex]) => swatch(hex,`${name} (${hex.toUpperCase()})`));
+  const saved = savedColors.map(hex => swatch(hex,`Custom color ${hex.toUpperCase()}`));
+  const custom = action('',() => picker.showPicker(),{label:'Custom color',title:'Custom color'});
+  custom.className = 'route-custom-color';
+  const svgNamespace = 'http://www.w3.org/2000/svg';
+  const icon = document.createElementNS(svgNamespace,'svg');
+  icon.setAttribute('viewBox','0 0 24 24');
+  icon.setAttribute('aria-hidden','true');
+  const palette = document.createElementNS(svgNamespace,'path');
+  palette.setAttribute('d','M12 2a10 10 0 0 0 0 20h1.5a2 2 0 0 0 1.5-3.3 1 1 0 0 1 .75-1.7H17a5 5 0 0 0 5-5A10 10 0 0 0 12 2Z M6 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z M9 5.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z M15 5.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z M18 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z');
+  palette.setAttribute('fill-rule','evenodd');
+  icon.append(palette);
+  custom.append(icon);
+  function updateSelection() {
+    const selected = draft.color.toLowerCase();
+    const presetIndex = routeColorPresets.findIndex(([,hex]) => hex === selected);
+    swatches.forEach((button,index) => button.setAttribute('aria-pressed',index === presetIndex));
+    saved.forEach((button,index) => button.setAttribute('aria-pressed',savedColors[index] === selected));
+    custom.setAttribute('aria-pressed',presetIndex === -1 && !savedColors.includes(selected));
+    custom.title = presetIndex === -1 ? `Custom color (${selected.toUpperCase()})` : 'Custom color';
+  }
+  function choose(value) {
+    draft.color = value;
+    picker.value = value;
+    updateSelection();
+  }
+  picker.addEventListener('input',() => choose(picker.value));
+  updateSelection();
+  return element('fieldset',{class:'route-color-field'},element('legend',{},'Route color'),
+    div('route-palette',swatches,div('route-custom-slot',custom,picker)),
+    saved.length ? element('div',{class:'route-custom-colors',role:'group','aria-label':'Custom colors'},
+      small('Custom colors'),div('route-palette',saved)) : null);
+}
+function branchGroupFields(state,render) {
+  const {draft} = state;
+  const groups = [...new Set(world.routes.map(route => route.group).filter(Boolean))];
+  const selected = state.creatingGroup ? 'create' : groups.includes(draft.group) ? `group:${draft.group}` : '';
+  const group = select([['','No branch group'],['create','Create branch group'],
+    ...groups.map(name => [`group:${name}`,name])],selected);
+  group.addEventListener('change',() => {
+    state.creatingGroup = group.value === 'create';
+    draft.group = group.value.startsWith('group:') ? group.value.slice('group:'.length) : '';
+    render();
+    if (state.creatingGroup) document.querySelector('.route-group-name')?.focus();
+    else document.querySelector('.route-group-select')?.focus();
+  });
+  group.className = 'route-group-select';
+  const name = input('text',draft.group,{class:'route-group-name',maxlength:40,required:''});
+  name.addEventListener('input',() => { draft.group = name.value; });
+  return [field('Branch group',group),state.creatingGroup ? field('Branch group name',name) : null];
+}
 function routeView(state, render) {
   if (!state.draft) {
     return [action('Create route',() => {
-      state.draft = {id:crypto.randomUUID(),name:'',color:'#80d8bd',letter:'',shape:'Circle',type:'Regional',
+      state.draft = {id:crypto.randomUUID(),name:'',color:'#69ddb2',letter:'',shape:'Circle',type:'Regional',
         group:'',offset:0,loop:false,stops:[],services:{}};
+      state.creatingGroup = false;
       state.tab = 'Identity';
       render();
     },{primary:true}),
     ...world.routes.map(route => div('entry',div('',element('strong',{},`${route.letter ? route.letter+' · ' : ''}${route.name}`),
       small([route.type,route.group,`${route.stops.length} stops`].filter(Boolean).join(' · '))),
-      action('Manage',() => { state.draft = structuredClone(route); state.tab = 'Stops'; render(); })))];
+      action('Manage',() => {
+        state.draft = structuredClone(route);
+        state.creatingGroup = false;
+        state.tab = 'Stops';
+        render();
+      })))];
   }
   const draft = state.draft;
   const tab = state.tab ?? 'Identity';
   const back = action('All routes',() => { state.draft = null; render(); });
   const nav = tabs(['Identity','Stops','Service'],tab,value => { state.tab = value; render(); });
   const finish = action('Save route',() => {
+    if (state.creatingGroup && !draft.group.trim()) {
+      state.tab = 'Identity';
+      render();
+      document.querySelector('.route-group-name')?.focus();
+      throw new Error('Enter a name for the new branch group.');
+    }
     validateRoute(world,draft);
-    const next = {...world,routes:[...world.routes.filter(route => route.id !== draft.id),draft]};
+    const route = state.creatingGroup ? {...draft,group:draft.group.trim()} : draft;
+    const next = {...world,routes:[...world.routes.filter(item => item.id !== route.id),route]};
     schedules = compileServices(next);
     world.routes = next.routes;
-    if (!world.colors.includes(draft.color)) world.colors.push(draft.color);
+    const color = route.color.toLowerCase();
+    const savedColors = world.colors ??= [];
+    if (!routeColorPresets.some(([,hex]) => hex === color) &&
+        !savedColors.some(value => value.toLowerCase() === color)) savedColors.push(color);
     state.draft = null;
     repaint();
     refresh('Stations');
@@ -792,21 +1103,15 @@ function routeView(state, render) {
   if (tab === 'Identity') {
     const name = input('text',draft.name,{maxlength:60});
     const letter = input('text',draft.letter,{maxlength:4});
-    const color = input('color',draft.color);
     const shape = select(['Circle','Square','Diamond'],draft.shape);
     const type = select(['Regional','Intercity','Heavy Metro','Light Rail'],draft.type);
-    const group = input('text',draft.group,{maxlength:40,placeholder:'Optional branch group'});
     const offset = input('number',draft.offset,{min:0,max:359});
-    const colors = select([['','Choose a color'],...new Set(['#80d8bd','#efba5d','#ea888e','#93bafa','#c49ef5',...world.colors])]);
-    colors.addEventListener('change',() => {
-      if (colors.value) { color.value = colors.value; draft.color = color.value; }
-    });
-    for (const [key,control] of Object.entries({name,letter,color,shape,type,group,offset})) {
+    for (const [key,control] of Object.entries({name,letter,shape,type,offset})) {
       control.addEventListener('input',() => { draft[key] = key === 'offset' ? Number(control.value) : control.value; });
     }
     return [back,nav,div('fields',field('Route name',name),field('Symbol text',letter),field('Symbol shape',shape),
-      field('Service type',type),field('Saved and preset colors',colors),field('Custom color',color),
-      field('Branch group',group),field('Departure offset (min)',offset)),finish];
+      field('Service type',type),routeColorField(draft),
+      ...branchGroupFields(state,render),field('Departure offset (min)',offset)),finish];
   }
   if (tab === 'Stops') {
     const platform = (stationId,key,label) => {
@@ -869,7 +1174,7 @@ function mapView() {
   const controls = Object.keys(layerOptions).filter(id => !boundaryLayers.includes(id)).map(control);
   const boundaries = element('fieldset',{class:'map-boundaries'},
     element('legend',{},'Boundaries'),
-    div('stack',boundaryLayers.map(control),small('County and ZIP Code boundaries appear as you zoom in.')));
+    div('stack',boundaryLayers.map(control),small('Zoom in to see border labels and ZIP Code areas.')));
   const legend = div('map-legend',Object.values(landUseStyles).map(({label,color}) => {
     const swatch = element('span',{class:'map-swatch','aria-hidden':'true'});
     swatch.style.backgroundColor = color;
@@ -902,14 +1207,28 @@ function settingsView(state, render) {
       if (state.confirm !== type) { state.confirm = type; tell('Click Restore again to open this autosave.'); return; }
       startWorld(slot,snapshot);
       tell('Autosave opened.');
-    }) : null))];
+    }) : null)),
+  element('small',{class:'map-credit'},
+    element('a',{href:'https://www.openstreetmap.org/copyright',target:'_blank',rel:'noopener'},'© OpenStreetMap contributors'),
+    ' · Terrain: USGS 3DEP · Public lands: NPS, ',
+    element('a',{href:'https://catalog.data.gov/dataset/fs-national-forests-dataset-us-forest-service-proclaimed-forests',target:'_blank',rel:'noopener'},'U.S. Forest Service'),
+    ' · Names: ',
+    element('a',{href:'https://www.geonames.org/',target:'_blank',rel:'noopener'},'GeoNames'))];
 }
 
 window.addEventListener('resize',() => {
   reflowTools();
   queueRepaint();
 });
-window.addEventListener('keydown',event => { if (event.key === 'Escape' && placement) cancelPlacement(); });
+window.addEventListener('keydown',event => {
+  if (event.key === 'Escape' && placement) cancelPlacement();
+  if (!world || (!windows.has('Build') && !windows.has('Projects')) ||
+      !event.ctrlKey || event.altKey || event.metaKey || event.key.toLowerCase() !== 'z') return;
+  if (event.target instanceof HTMLElement &&
+      (event.target.isContentEditable || event.target.matches('input:not([type=checkbox]):not([type=color]),textarea'))) return;
+  event.preventDefault();
+  restoreConstruction(event.shiftKey);
+});
 setInterval(() => {
   if (!world || !speed) return;
   world.clock += speed/10;
@@ -919,4 +1238,11 @@ setInterval(() => {
   if (!world) return;
   saves.save(slot,world,'auto').catch(error => tell(error.message));
 },45000);
-home().catch(error => tell(error.message));
+const devReload = window.railwayDevReload;
+devReload?.onRequest(() => devReload.ready(world ? {slot,world,camera} : null));
+async function openInitialView() {
+  const checkpoint = await devReload?.resume();
+  if (checkpoint) startWorld(checkpoint.slot,checkpoint.world,checkpoint.camera);
+  else await home();
+}
+openInitialView().catch(error => tell(error.message));

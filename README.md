@@ -2,15 +2,15 @@
 
 A local Windows desktop game for designing and operating a railway network. The offline map covers the contiguous United States, with local detail around all eight starting cities. Construction uses geographic coordinates and meter-based geometry.
 
-Select **U.S.** for the national view with state borders, major rivers, and lakes. Select **City** for main roads, then zoom further for local streets and building footprints. Each mapped carriageway is drawn as a single stroke, so divided highways show separate lines when their spacing is visible. The **Map** tool has independent toggles for state borders, water, roads, buildings, terrain relief, and parks and woodland. Local street detail covers roughly 10 km across around each starting city, with terrain relief extending beyond that area. For sources and redistribution terms, see [Offline map data](src/basemap/LICENSE.md).
+Select **U.S.** for the national view with state borders, major rivers, and lakes. Select **City** for main roads, then zoom further for local streets and building footprints. At close zoom, nearby carriageways blend into a single road surface. Ramps and access roads use narrower strokes. The **Map** tool has independent toggles for state borders, water, roads, buildings, terrain relief, and parks and woodland. Local street detail covers roughly 10 km across around each starting city, with terrain relief extending beyond that area. For sources and redistribution terms, see [Offline map data](src/basemap/LICENSE.md).
 
-The **Land-use colors** toggle controls the color fills for universities and colleges, schools, hospitals, national forests, and national parks. The Map tool shows the color key. Around each starting city, regional extracts extend roads, water, parks, and mapped land use to roughly 100 km across, with finer building and street detail in the original downtown area. Federal park and forest boundaries cover the contiguous U.S.
+The **Land-use colors** toggle controls the color fills for schools, colleges, and universities, shopping and commercial areas, hospitals, airports, national forests, and national parks. The Map tool shows the color key. Around each starting city, regional extracts extend roads, water, parks, and mapped land use to roughly 100 km across, with finer building and street detail in the original downtown area. Federal park and forest boundaries cover the contiguous U.S.
 
 Offline terrain relief connects starting cities within 450 km of each other. The current corridor runs from Washington, D.C. to New York, and the **Terrain relief** toggle controls it.
 
 The game reads offline map tiles for the viewport and a small margin around it. It loads the finer downtown tiles as you zoom in and releases decoded data as you move away.
 
-Place names progress from major cities to smaller towns and neighborhoods as you zoom in. Under **Map → Boundaries**, State borders, County borders, and ZIP Code areas have independent toggles. County and ZIP Code layers start off and appear at closer zoom levels. ZIP Code areas use Census ZIP Code Tabulation Areas.
+Place names progress from major cities to smaller towns and neighborhoods as you zoom in. Country, state, and county borders appear at every map zoom. Zoom in for names on both sides of a border. Under **Map → Boundaries**, State borders, County borders, and ZIP Code areas have independent toggles. ZIP Code areas start off and appear at closer zoom levels.
 
 ## Run the game
 
@@ -22,6 +22,8 @@ npm.cmd start
 ```
 
 The first installation needs access to npm and the Electron release download. The game and saves work offline after installation. Start with **New World** or open one of the three save slots. **Tutorial** walks through building and operating your first line.
+
+For Codex development, restart the game once with `npm.cmd start` after installing the reload handler. Review and trust the project's Stop hook in Codex. After each completed turn, the running window reloads its renderer and resumes the active world and map view from memory. Changes to Electron's main process or preload still require a restart.
 
 ## Run tests
 

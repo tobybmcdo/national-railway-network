@@ -13,12 +13,22 @@ const directory = new URL('../src/basemap/', import.meta.url);
 const archiveUrl = 'https://data.source.coop/protomaps/openstreetmap/tiles/v3.pmtiles';
 const greenKinds = new Set(['park','garden','nature_reserve','forest','wood','grass','recreation_ground','meadow','national_park','protected_area','village_green','scrub']);
 const civicKinds = {
-  university:'universities',college:'universities',
+  university:'schools',college:'schools',
   school:'schools',kindergarten:'schools',hospital:'hospitals',
 };
+const commercialKinds = new Set(['commercial','retail','mall']);
+function roadLayer(kind,detail) {
+  if (['highway','major_road','medium_road'].includes(kind)) {
+    return detail?.endsWith('_link') ? 'roadLinks' : 'mainRoads';
+  }
+  if (kind === 'minor_road' || detail === 'living_street') {
+    return ['service','track'].includes(detail) ? 'accessRoads' : 'roads';
+  }
+  return null;
+}
 const [mode,...indexes] = process.argv.slice(2);
-if (!['vectors','regional','terrain','corridors','national','public-land'].includes(mode)) {
-  throw Error('Specify vectors, regional, terrain, corridors, national, or public-land.');
+if (!['vectors','regional','airports','terrain','corridors','national','public-land'].includes(mode)) {
+  throw Error('Specify vectors, regional, airports, terrain, corridors, national, or public-land.');
 }
 const selected = indexes.length ? indexes.map(Number) : cities.map((_city,index) => index);
 await mkdir(directory,{recursive:true});
@@ -31,7 +41,8 @@ function tilePosition(lon,lat,zoom) {
 }
 
 async function vectorData(city,key) {
-  const regional = mode === 'regional';
+  const airportsOnly = mode === 'airports';
+  const regional = mode === 'regional' || airportsOnly;
   const zoom = regional ? 12 : 15;
   const longitudeSpan = regional ? .65 : .06;
   const latitudeSpan = regional ? .5 : .048;
@@ -67,26 +78,28 @@ async function vectorData(city,key) {
     const [left,top] = tilePosition(west,north,zoom);
     const [right,bottom] = tilePosition(east,south,zoom);
     const tiles = [];
-    const counts = {roads:0,mainRoads:0,buildings:0,green:0,water:0,streams:0,universities:0,schools:0,hospitals:0};
+    const counts = airportsOnly ? {airports:0}
+      : {roads:0,mainRoads:0,roadLinks:0,accessRoads:0,buildings:0,green:0,water:0,streams:0,commercial:0,schools:0,hospitals:0};
     for (let y = top; y <= bottom; y++) {
       for (let x = left; x <= right; x++) {
         const result = await archive.getZxy(zoom,x,y);
         if (!result) continue;
         const tile = new VectorTile(new PbfReader(new Uint8Array(result.data)));
         const paths = Object.fromEntries(Object.keys(counts).map(layer => [layer,[]]));
-        for (const name of ['roads','buildings','landuse','natural','water','physical_line']) {
+        for (const name of airportsOnly ? ['landuse'] : ['roads','buildings','landuse','natural','water','physical_line']) {
           const layer = tile.layers[name];
           if (!layer) continue;
           for (let index = 0; index < layer.length; index++) {
             const feature = layer.feature(index);
             const kind = feature.properties['pmap:kind'];
             const detail = feature.properties['pmap:kind_detail'];
-            const target = name === 'buildings' && feature.type === 3 ? 'buildings'
-              : name === 'roads' && feature.type === 2 && ['highway','major_road'].includes(kind) ? 'mainRoads'
-              : name === 'roads' && feature.type === 2 && kind === 'minor_road' && !['service','track'].includes(detail) ? 'roads'
+            const target = airportsOnly ? (feature.type === 3 && kind === 'aerodrome' ? 'airports' : null)
+              : name === 'buildings' && feature.type === 3 ? 'buildings'
+              : name === 'roads' && feature.type === 2 ? roadLayer(kind,detail)
               : name === 'water' && feature.type === 3 ? 'water'
               : (name === 'water' || name === 'physical_line') && feature.type === 2 && ['river','stream','canal','drain','ditch','riverbank','waterway'].includes(kind) ? 'streams'
               : name === 'landuse' && feature.type === 3 && Object.hasOwn(civicKinds,kind) ? civicKinds[kind]
+              : name === 'landuse' && feature.type === 3 && commercialKinds.has(kind) ? 'commercial'
               : (name === 'landuse' || name === 'natural') && feature.type === 3 && greenKinds.has(kind) ? 'green' : null;
             if (!target) continue;
             for (const line of feature.loadGeometry()) {
@@ -97,13 +110,19 @@ async function vectorData(city,key) {
             counts[target]++;
           }
         }
-        tiles.push({x,y,paths});
+        if (!airportsOnly || paths.airports.length) tiles.push({x,y,paths});
       }
+    }
+    const snapshot = meta['planetiler:osm:osmosisreplicationtime'];
+    if (airportsOnly) {
+      if (!counts.airports) throw Error(`Missing airport boundaries for ${city.name}.`);
+      console.log(city.name,counts);
+      return {tiles,snapshot};
     }
     if (!counts.mainRoads || (!regional && (!counts.roads || !counts.buildings))) {
       throw Error(`Missing map detail for ${city.name}.`);
     }
-    await writeTilePack(directory,key,tiles,meta['planetiler:osm:osmosisreplicationtime']);
+    await writeTilePack(directory,key,tiles,snapshot);
     console.log(city.name,counts);
   } finally {
     await file.close();
@@ -196,6 +215,18 @@ async function publicLandData() {
 
 if (mode === 'national') await nationalData();
 else if (mode === 'public-land') await publicLandData();
+else if (mode === 'airports') {
+  const tiles = {};
+  const snapshots = new Set();
+  for (const city of cities) {
+    const key = city.name.split(',')[0].toLowerCase().replaceAll(' ','-');
+    const result = await vectorData(city,key);
+    snapshots.add(result.snapshot);
+    for (const {x,y,paths} of result.tiles) tiles[`${x},${y}`] = paths.airports;
+  }
+  await writeFile(new URL('airport-data.js',directory),
+    `// Protomaps and OpenStreetMap contributors. See LICENSE.md.\n// Source snapshots: ${[...snapshots].join(', ')}\nexport default ${JSON.stringify(tiles)};\n`);
+}
 else if (mode === 'corridors') {
   for (let index = 0; index < corridorTiles.length; index += 4) {
     const batch = corridorTiles.slice(index,index+4);

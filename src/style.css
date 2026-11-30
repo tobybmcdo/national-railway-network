@@ -11,6 +11,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 button.primary,button[aria-pressed="true"]{background:var(--steel);color:#182825;font-weight:650}
 button.primary:hover,button[aria-pressed="true"]:hover{background:#d0e3ee}
 input,select{max-width:100%;min-width:0;border:1px solid #638079;background:#1a2b28;color:inherit;padding:.4rem}
+select,input:is([type=text],[type=number]){padding:.2rem .4rem;border-radius:var(--button-radius)}
 input[type=checkbox]{accent-color:#b9cdda}
 h1,h2,h3,p{margin:0}
 p{line-height:1.5}
@@ -33,21 +34,35 @@ small,.secondary{color:var(--muted)}
 .placement{position:absolute;bottom:.8rem;left:50%;translate:-50%;max-width:42%;padding:.55rem;background:#182825}
 .track-readout{position:absolute;pointer-events:none;padding:.25rem .5rem;border-radius:var(--window-radius);background:#031926;color:#fff;font-size:.75rem;white-space:nowrap;font-variant-numeric:tabular-nums}
 .track-readout.too-tight{background:#a2252d}
-.tool{display:flex;flex-direction:column;position:absolute;top:1rem;right:1rem;width:420px;height:455px;max-width:calc(100% - 2rem);max-height:calc(100% - 2rem);min-width:270px;min-height:180px;resize:both;overflow:hidden;border-radius:var(--window-radius);background:var(--panel);box-shadow:0 12px 40px #080e11aa;border:1px solid #577168}
-.tool header{display:flex;justify-content:space-between;align-items:center;padding:.55rem .75rem;background:#1b2d2a;cursor:move;gap:.5rem;touch-action:none}
+.tool{display:flex;flex-direction:column;position:absolute;top:1rem;right:1rem;width:350px;height:455px;max-width:calc(100% - 2rem);max-height:calc(100% - 2rem);min-width:270px;min-height:180px;resize:both;overflow:hidden;border-radius:var(--window-radius);background:var(--panel);box-shadow:0 12px 40px #080e11aa;border:1px solid #577168}
+.tool header{display:flex;flex:none;justify-content:space-between;align-items:center;padding:.55rem .75rem;background:#1b2d2a;cursor:move;gap:.5rem;touch-action:none}
 .tool header h2{font-size:1.1rem}
 .tool header button{padding:.35rem .5rem}
 .content{padding:.85rem;overflow:auto;flex:1}
 .stack{display:grid;gap:.65rem;align-content:start}
 label.field{display:grid;gap:.2rem}
 .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem}
+.game .tool:not(.compact-fields) .fields{grid-template-columns:minmax(0,1fr)}
+.route-color-field{grid-column:1/-1;min-width:0;margin:0;padding:0;border:0}
+.route-color-field legend{padding:0;margin-bottom:.3rem}
+.route-palette{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:.3rem}
+.route-palette button{padding:0;min-height:1.65rem}
+.game .route-color-field .route-palette .route-swatch{background:var(--swatch)}
+.game .route-color-field .route-palette .route-swatch:hover{filter:brightness(.88)}
+.route-palette button[aria-pressed="true"]{box-shadow:inset 0 0 0 2px #fff,inset 0 0 0 4px #182825}
+.route-custom-slot{position:relative;display:grid}
+.game .route-color-field .route-palette .route-custom-color{display:grid;place-items:center;background:var(--steel);color:#000}
+.game .route-color-field .route-palette .route-custom-color:hover{background:#d0e3ee}
+.route-custom-color svg{display:block;width:1rem;height:1rem;fill:currentColor}
+.route-custom-slot input{position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none}
+.route-custom-colors{display:grid;gap:.3rem;margin-top:.55rem}
 .entry{padding:.55rem 0;border-bottom:1px solid #54746a;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem}
 .entry div{display:grid;gap:.15rem}
 .launch{min-height:100%;display:grid;place-content:center;gap:1.5rem;padding:2rem;background:radial-gradient(ellipse at 15% 0%,#2a5148,transparent 70%),#182825}
 .launch h1{max-width:15ch;font-size:clamp(2rem,5vw,4.6rem);line-height:1;letter-spacing:-.055em}
 .launch .tool{position:static;resize:none;width:min(760px,90vw);height:auto;min-height:0;max-width:none;max-height:none}
 .launch.home{position:relative;isolation:isolate;grid-template: auto 1fr / minmax(0,1fr);padding-inline:min(2rem,5vw)}
-.home-map{position:absolute;inset:0;width:100%;height:100%;opacity:.65;pointer-events:none;z-index:-1}
+.home-map{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.65;pointer-events:none;z-index:-1}
 .home h1{max-width:none;font-family:"Momo Trust Display",system-ui,sans-serif;font-weight:400}
 .home .tool{place-self:center}
 .launch .content{padding:1.2rem}

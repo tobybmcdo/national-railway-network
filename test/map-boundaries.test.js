@@ -1,8 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mercator } from '../src/geometry.js';
+import { boundaryLabelAnchors } from '../src/map-boundaries.js';
+import countries from '../src/basemap/international-boundaries.js';
+import detail from '../src/basemap/us-boundaries-detail.js';
 
 const levels = ['overview','regional','local','detail'];
 const groupedPaths = groups => groups.flatMap(group => group[4]);
+
+test('border labels identify the correct sides of country, state and county borders', () => {
+  const nearest = (groups,lat,lon) => {
+    const {x,y} = mercator({lat,lon});
+    return boundaryLabelAnchors(groups,x,-y,900,700,.05)[0];
+  };
+  const canada = nearest(countries,49,-100);
+  assert.deepEqual(canada.pair,['United States','Canada']);
+  assert.ok(canada.ny > 0,'The United States is south of this Canadian border');
+  const mexico = nearest(countries,32.55,-117.05);
+  assert.deepEqual(mexico.pair,['United States','Mexico']);
+  assert.ok(mexico.ny < 0,'The United States is north of this Mexican border');
+  const state = nearest(detail.states,38.9,-77.070);
+  assert.deepEqual(state.pair,['District of Columbia','Virginia']);
+  assert.ok(state.nx > 0 && state.ny < 0);
+  const county = nearest(detail.counties,38.845,-77.085);
+  assert.deepEqual(county.pair,['Arlington County','Alexandria city']);
+  assert.ok(county.ny < 0);
+});
 
 function points(path) {
   let x = 0, y = 0;
