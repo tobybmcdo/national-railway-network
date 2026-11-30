@@ -2,7 +2,15 @@ const earthRadius = 6371000;
 const radians = Math.PI / 180;
 export const trackSpacing = 4.5;
 export const minimumCurveRadius = 100;
+export const stationPlatformWidths = Object.freeze({normal:4.5,narrow:2.5,wide:7});
+const maximumStationTurn = Math.PI / 2;
+const shortTrackLength = 250;
+const arcTangentTolerance = 2 * radians;
+const curveLateralAcceleration = .8; // m/s² used for the game's curve speed estimate
 const trackPaths = new WeakMap();
+const platformPaths = new WeakMap();
+const distancesByPath = new WeakMap();
+const approachCache = new WeakMap();
 
 export function distance(a, b) {
   const lat = (b.lat - a.lat) * radians;
@@ -70,18 +78,73 @@ export function parallelTrackPaths(item) {
   return paths;
 }
 
+function stationCrossSection({lanes,platformSlots,platformWidth}) {
+  const width = stationPlatformWidths[platformWidth] ?? stationPlatformWidths.normal;
+  // Track lane order runs right to left. The platform diagram uses left to right.
+  const slots = platformSlots.map(slot => lanes-slot);
+  const offsets = [0];
+  for (let lane = 1; lane < lanes; lane++) {
+    const gap = platformWidth && slots.includes(lane) ? Math.max(trackSpacing,width+2) : trackSpacing;
+    offsets.push(offsets.at(-1)+gap);
+  }
+  const center = offsets.at(-1)/2;
+  const tracks = offsets.map(offset => offset-center);
+  const platforms = slots.map(slot => {
+    if (slot === 0) return {offset:tracks[0]-width/2-1,width};
+    if (slot === lanes) return {offset:tracks.at(-1)+width/2+1,width};
+    const gap = tracks[slot]-tracks[slot-1];
+    return {offset:(tracks[slot]+tracks[slot-1])/2,width:Math.min(width,gap-2)};
+  });
+  return {tracks,platforms};
+}
+
+function stationDistances(points) {
+  const cached = distancesByPath.get(points);
+  if (cached) return cached;
+  const distances = [0];
+  for (let i = 1; i < points.length; i++) distances.push(distances.at(-1)+distance(points[i-1],points[i]));
+  distancesByPath.set(points,distances);
+  return distances;
+}
+
+function stationApproachLength(length) {
+  return Math.min(25,length/5);
+}
+
+export function stationPlatformBlocks(item) {
+  if (!item.platformSlots?.length) return [];
+  let blocks = platformPaths.get(item);
+  if (!blocks) {
+    blocks = stationCrossSection(item).platforms.map(({offset,width}) => {
+      const [left,right] = pathsAtOffsets(item.points,[offset-width/2,offset+width/2]);
+      return [...left,...right.toReversed()];
+    });
+    platformPaths.set(item,blocks);
+  }
+  return blocks;
+}
+
 function offsetTrackPaths(points,lanes,startInside,endInside) {
-  const bearings = points.map((point,index) => {
+  const offsets = Array.from({length:lanes},(_,index) => (index-(lanes-1)/2)*trackSpacing);
+  return pathsAtOffsets(points,offsets,startInside,endInside);
+}
+
+function pathsAtOffsets(points,offsets,startInside,endInside) {
+  const normals = points.map((point,index) => {
     let before = points[Math.max(0,index-1)];
     let after = points[Math.min(points.length-1,index+1)];
     if (index === 0 && startInside) [before,after] = [startInside,point];
     if (index === points.length-1 && endInside) [before,after] = [point,endInside];
-    return Math.atan2(after.lat-before.lat,(after.lon-before.lon)*Math.cos(point.lat*radians));
+    const eastScale = Math.cos(point.lat*radians);
+    const bearing = Math.atan2(after.lat-before.lat,(after.lon-before.lon)*eastScale);
+    return {lat:Math.cos(bearing)/(earthRadius*radians),
+      lon:-Math.sin(bearing)/(earthRadius*radians*eastScale)};
   });
-  return Array.from({length:lanes},(_,index) => {
-    const offset = (index-(lanes-1)/2)*trackSpacing;
+  return offsets.map(offset => {
     if (offset === 0) return points;
-    return points.map((point,i) => offsetPoint(point,-Math.sin(bearings[i])*offset,Math.cos(bearings[i])*offset));
+    return points.map((point,i) => ({
+      lat:point.lat+normals[i].lat*offset,lon:point.lon+normals[i].lon*offset,
+    }));
   });
 }
 
@@ -90,6 +153,26 @@ function trackSegments(path) {
   return points.slice(1).map((end,index) => ({
     start:points[index],end,first:index === 0,last:index === points.length-2,
   }));
+}
+
+export function closestInfrastructure(point,items,radius) {
+  const {x,y} = mercator(point);
+  let nearest = radius;
+  let result;
+  for (const item of items) {
+    for (const path of parallelTrackPaths(item)) {
+      for (const {start,end} of trackSegments(path)) {
+        const dx = end.x-start.x;
+        const dy = end.y-start.y;
+        const t = Math.max(0,Math.min(1,((x-start.x)*dx+(y-start.y)*dy)/(dx*dx+dy*dy || 1)));
+        const separation = Math.hypot(x-start.x-t*dx,y-start.y-t*dy);
+        if (separation > nearest) continue;
+        nearest = separation;
+        result = item;
+      }
+    }
+  }
+  return result;
 }
 
 function segmentsOverlap(a,b) {
@@ -143,11 +226,34 @@ export function trackLaneMapping(snap, lanes, atStart, firstLane = snap.firstLan
   });
 }
 
-export function trackSectionGeometry(start, end, lanes) {
+export function stationLaneMapping(snap,lanes,atStart,firstStationLane) {
+  if (!snap.item || lanes <= snap.item.lanes) return trackLaneMapping(snap,lanes,atStart);
+  const count = snap.item.lanes;
+  const first = firstStationLane ?? Math.floor((lanes-count)/2);
+  const reversed = snap.atStart === atStart;
+  return Array.from({length:lanes},(_,index) => {
+    const lane = index-first;
+    return lane < 0 || lane >= count ? null : reversed ? count-1-lane : lane;
+  });
+}
+
+export function crossoverGeometry(start,end) {
+  const from = trackLaneMapping(start,2,true);
+  const to = trackLaneMapping(end,2,false);
+  const {points} = trackSectionGeometry(start,end,2);
+  const trackPaths = from.map((lane,index) => trackSectionGeometry(
+    {...start,laneMap:[lane]},{...end,laneMap:[to[1-index]]},1,
+  ).trackPaths[0]);
+  return {points,trackPaths};
+}
+
+export function trackSectionGeometry(start, end, lanes, kind = 'track', platformLayout) {
   function connections(snap, atStart) {
     if (!snap.item) return [];
     const paths = parallelTrackPaths(snap.item);
-    return (snap.laneMap ?? trackLaneMapping(snap,lanes,atStart)).map(index => {
+    const mapping = kind === 'station' ? stationLaneMapping : trackLaneMapping;
+    return (snap.laneMap ?? mapping(snap,lanes,atStart)).map(index => {
+      if (index == null) return null;
       const path = paths[index];
       return snap.atStart ? [path[0], path[1]] : [path.at(-1), path.at(-2)];
     });
@@ -156,24 +262,85 @@ export function trackSectionGeometry(start, end, lanes) {
   const starts = connections(start, true);
   const ends = connections(end, false);
   function center(connections,index,fallback) {
-    if (!connections.length) return fallback;
-    const sum = connections.reduce(({lat,lon},pair) => ({
+    const connected = connections.filter(Boolean);
+    if (!connected.length) return fallback;
+    const sum = connected.reduce(({lat,lon},pair) => ({
       lat:lat+pair[index].lat,lon:lon+pair[index].lon,
     }),{lat:0,lon:0});
-    return {lat:sum.lat/connections.length,lon:sum.lon/connections.length};
+    return {lat:sum.lat/connected.length,lon:sum.lon/connected.length};
   }
   const startInside = center(starts,1,start.inside);
   const endInside = center(ends,1,end.inside);
-  const points = trackGeometry(center(starts,0,start.point),center(ends,0,end.point),startInside,endInside);
+  const firstPoint = center(starts,0,start.point);
+  const lastPoint = center(ends,0,end.point);
+  if (kind === 'station') {
+    const layout = {lanes,platformSlots:[],...platformLayout};
+    const offsets = stationCrossSection(layout).tracks;
+    function alignedEnd(connections,point,inside,atStart) {
+      if (!connections.includes(null)) return [point,inside];
+      const first = connections.findIndex(Boolean);
+      const last = connections.findLastIndex(Boolean);
+      if (first < 0) return [point,inside];
+      const offset = -(offsets[first]+offsets[last])/2;
+      const midpoint = index => {
+        const a = connections[first][index];
+        const b = connections[last][index];
+        return {lat:(a.lat+b.lat)/2,lon:(a.lon+b.lon)/2};
+      };
+      const edge = midpoint(0);
+      const neighbor = midpoint(1);
+      const [path] = pathsAtOffsets(atStart ? [neighbor,edge] : [edge,neighbor],[offset]);
+      return atStart ? path.toReversed() : path;
+    }
+    const [stationStart,insideStart] = alignedEnd(starts,firstPoint,startInside,true);
+    const [stationEnd,insideEnd] = alignedEnd(ends,lastPoint,endInside,false);
+    const centerline = circularSection(stationStart,stationEnd,insideStart,insideEnd,{dense:!!platformLayout});
+    if (platformLayout) {
+      const reshapeStart = start.item?.kind === 'track';
+      const reshapeEnd = end.item?.kind === 'track';
+      const section = stationTracks(centerline,reshapeStart ? [] : starts,reshapeEnd ? [] : ends,layout);
+      const trackApproaches = [];
+      function addApproach(snap,atStart) {
+        const mapping = snap.laneMap ?? stationLaneMapping(snap,lanes,atStart);
+        const paths = parallelTrackPaths(snap.item);
+        const points = [];
+        for (const [index,lane] of mapping.entries()) {
+          if (lane == null) continue;
+          const oldEnd = snap.atStart ? paths[lane][0] : paths[lane].at(-1);
+          const path = section.trackPaths[index];
+          const newEnd = atStart ? path[0] : path.at(-1);
+          if (oldEnd.lat !== newEnd.lat || oldEnd.lon !== newEnd.lon) points.push({lane,point:newEnd});
+        }
+        if (points.length) trackApproaches.push({itemId:snap.item.id,atStart:snap.atStart,points});
+      }
+      if (reshapeStart) addApproach(start,true);
+      if (reshapeEnd) addApproach(end,false);
+      return trackApproaches.length ? {...section,trackApproaches} : section;
+    }
+    const paths = offsetTrackPaths(centerline.points,lanes);
+    const arcs = paths.map((path,index) => {
+      const from = starts[index];
+      const to = ends[index];
+      return circularSection(from ? from[0] : path[0],to ? to[0] : path.at(-1),
+        from?.[1],to?.[1],{fallbackTurn:centerline.halfTurn});
+    });
+    return {
+      points:centerline.points,
+      trackPaths:arcs.map(arc => arc.points),
+      curvePercent:Math.max(centerline.curvePercent,...arcs.map(arc => arc.curvePercent)),
+    };
+  }
+  const stationStart = start.item?.kind === 'station' && !!start.item.platformWidth;
+  const stationEnd = end.item?.kind === 'station' && !!end.item.platformWidth;
+  const points = trackGeometry(firstPoint,lastPoint,startInside,endInside,stationStart,stationEnd);
   if (lanes === 1 && !starts.length && !ends.length) return {points};
 
   // Give every lane the same curve. Taper only the corrections needed to reach snapped endpoints.
   const paths = offsetTrackPaths(points,lanes,startInside,endInside);
   const transition = Math.max(1,Math.ceil((points.length-1)/5));
-  const weight = index => {
-    const t = Math.min(1,index/transition);
-    return (1-t)*(1-t)*(1+2*t);
-  };
+  const distances = stationStart || stationEnd ? stationDistances(points) : null;
+  const length = distances?.at(-1);
+  const approach = length && stationApproachLength(length);
   return {
     points,
     trackPaths: paths.map((path, index) => {
@@ -185,13 +352,142 @@ export function trackSectionGeometry(start, end, lanes) {
         const remaining = path.length-1-i;
         if (i === 0) return from;
         if (remaining === 0) return to;
-        const a = weight(i);
-        const b = weight(remaining);
+        const a = blendWeight(stationStart && approach ? distances[i]/approach : i/transition);
+        const b = blendWeight(stationEnd && approach ? (length-distances[i])/approach : remaining/transition);
         return {lat:point.lat+a*(from.lat-first.lat)+b*(to.lat-last.lat),
           lon:point.lon+a*(from.lon-first.lon)+b*(to.lon-last.lon)};
       });
     }),
   };
+}
+
+function blendWeight(progress) {
+  const t = Math.min(1,progress);
+  return (1-t)*(1-t)*(1+2*t);
+}
+
+function moveTrackEnd(path,point,atStart) {
+  const ordered = atStart ? path : path.toReversed();
+  const distances = stationDistances(ordered);
+  const length = stationApproachLength(distances.at(-1));
+  if (!length) return path;
+  const start = ordered[0];
+  const lat = point.lat-start.lat;
+  const lon = point.lon-start.lon;
+  let index = 1;
+  const updated = [point];
+  const steps = Math.ceil(length/2);
+  for (let step = 1; step <= steps; step++) {
+    const at = step/steps*length;
+    while (distances[index] < at) index++;
+    const a = ordered[index-1];
+    const b = ordered[index];
+    const t = (at-distances[index-1])/(distances[index]-distances[index-1]);
+    const shift = blendWeight(at/length);
+    updated.push({lat:a.lat+(b.lat-a.lat)*t+lat*shift,lon:a.lon+(b.lon-a.lon)*t+lon*shift});
+  }
+  // Keep all original vertices past the approach.
+  updated.push(...ordered.slice(distances[index] === length ? index+1 : index));
+  return atStart ? updated : updated.toReversed();
+}
+
+export function tracksWithStationApproaches(tracks,stations) {
+  const approaches = stations.flatMap(station => station.trackApproaches ?? []);
+  if (!approaches.length) return tracks;
+  return tracks.map(track => {
+    for (const approach of approaches) {
+      if (approach.itemId !== track.id) continue;
+      let cache = approachCache.get(approach);
+      if (!cache) approachCache.set(approach,cache = new WeakMap());
+      const cached = cache.get(track);
+      if (cached) {
+        track = cached;
+        continue;
+      }
+      const targets = new Map(approach.points.map(({lane,point}) => [lane,point]));
+      const trackPaths = parallelTrackPaths(track).map((path,lane) => targets.has(lane)
+        ? moveTrackEnd(path,targets.get(lane),approach.atStart) : path);
+      const endpoints = trackPaths.map(path => approach.atStart ? path[0] : path.at(-1));
+      const average = key => endpoints.reduce((sum,point) => sum+point[key],0)/endpoints.length;
+      const points = moveTrackEnd(track.points,{lat:average('lat'),lon:average('lon')},approach.atStart);
+      const adjusted = {...track,points,trackPaths};
+      cache.set(track,adjusted);
+      track = adjusted;
+    }
+    return track;
+  });
+}
+
+function stationTracks(centerline,starts,ends,layout) {
+  const {points,halfTurn,radius} = centerline;
+  const {tracks} = stationCrossSection(layout);
+  const distances = stationDistances(points);
+  const length = distances.at(-1);
+  const approach = stationApproachLength(length);
+  const trackPaths = pathsAtOffsets(points,tracks).map((path,index) => {
+    if ((!starts[index] && !ends[index]) || !length) return path;
+    const first = path[0];
+    const last = path.at(-1);
+    const from = starts[index]?.[0] ?? first;
+    const to = ends[index]?.[0] ?? last;
+    return path.map((point,i) => {
+      if (i === 0) return from;
+      if (i === path.length-1) return to;
+      const a = blendWeight(distances[i]/approach);
+      const b = blendWeight((length-distances[i])/approach);
+      return {lat:point.lat+a*(from.lat-first.lat)+b*(to.lat-last.lat),
+        lon:point.lon+a*(from.lon-first.lon)+b*(to.lon-last.lon)};
+    });
+  });
+  const innerRadius = Math.min(...tracks.map(offset => radius-Math.sign(halfTurn)*offset));
+  return {points,trackPaths,length,curvePercent:Math.max(centerline.curvePercent,
+    innerRadius > 0 ? 100*minimumCurveRadius/innerRadius : Infinity)};
+}
+
+function circularSection(start,end,startInside,endInside,{fallbackTurn = 0,dense = false,matchTangents = false} = {}) {
+  // Use a local meter grid so the curve is circular on the ground.
+  const northScale = earthRadius * radians;
+  const eastScale = northScale * Math.cos((start.lat+end.lat)/2 * radians);
+  const east = (end.lon-start.lon)*eastScale;
+  const north = (end.lat-start.lat)*northScale;
+  const chord = Math.hypot(east,north);
+  const straight = {points:[start,end],halfTurn:0,radius:Infinity,curvePercent:0};
+  if (!chord) return straight;
+  const ux = east/chord;
+  const uy = north/chord;
+  const angleFromChord = (x,y) => Math.atan2(ux*y-uy*x,ux*x+uy*y);
+  const turns = [];
+  if (startInside) turns.push(-angleFromChord((start.lon-startInside.lon)*eastScale,(start.lat-startInside.lat)*northScale));
+  if (endInside) turns.push(angleFromChord((endInside.lon-end.lon)*eastScale,(endInside.lat-end.lat)*northScale));
+  // With two connections, balance the tangent at each end of the same circular arc.
+  const halfTurn = turns.length ? turns.reduce((sum,turn) => sum+turn,0)/turns.length : fallbackTurn;
+  if (matchTangents && (Math.abs(halfTurn) > Math.PI/2 ||
+      (turns.length === 2 && Math.abs(turns[0]-turns[1]) > arcTangentTolerance))) return null;
+  if (Math.abs(halfTurn) < 1e-7) {
+    if (!dense) return straight;
+    const segments = Math.max(12,Math.min(640,Math.ceil(chord/2)));
+    return {...straight,points:Array.from({length:segments+1},(_,i) => {
+      if (i === 0) return start;
+      if (i === segments) return end;
+      const t = i/segments;
+      return {lat:start.lat+(end.lat-start.lat)*t,lon:start.lon+(end.lon-start.lon)*t};
+    })};
+  }
+  const curvePercent = 100*Math.max(2*Math.abs(halfTurn)/maximumStationTurn,
+    2*minimumCurveRadius*Math.abs(Math.sin(halfTurn))/chord);
+  // Keep rejected previews bounded when the pointer is behind a connection.
+  const previewTurn = Math.max(-Math.PI/2,Math.min(Math.PI/2,halfTurn));
+  const radius = chord/(2*Math.sin(previewTurn));
+  const segments = Math.max(12,Math.min(dense ? 640 : 128,Math.ceil(Math.abs(2*radius*previewTurn)/(dense ? 2 : 10))));
+  const points = Array.from({length:segments+1},(_,index) => {
+    if (index === 0) return start;
+    if (index === segments) return end;
+    const angle = previewTurn*(2*index/segments-1);
+    const x = chord/2+radius*Math.sin(angle);
+    const y = radius*(Math.cos(previewTurn)-Math.cos(angle));
+    return {lat:start.lat+(uy*x+ux*y)/northScale,lon:start.lon+(ux*x-uy*y)/eastScale};
+  });
+  return {points,halfTurn,radius:Math.abs(radius),curvePercent};
 }
 
 export function trackCurvePercent(section) {
@@ -221,8 +517,18 @@ export function trackCurvePercent(section) {
   return tightness;
 }
 
-export function trackGeometry(start, end, startInside, endInside) {
+export function trackCurveSpeed(curvePercent) {
+  const radius = 100*minimumCurveRadius/curvePercent;
+  return 3.6*Math.sqrt(radius*curveLateralAcceleration);
+}
+
+export function trackGeometry(start, end, startInside, endInside, fineStart = false, fineEnd = false) {
   if (!startInside && !endInside) return [start, end];
+  const chord = distance(start,end);
+  if (chord <= shortTrackLength) {
+    const arc = circularSection(start,end,startInside,endInside,{dense:fineStart || fineEnd,matchTangents:true});
+    if (arc?.halfTurn) return arc.points;
+  }
   const span = Math.hypot(end.lon - start.lon, end.lat - start.lat);
   function handle(origin, fallback, inside) {
     const x = inside ? origin.lon - inside.lon : fallback.lon - origin.lon;
@@ -233,13 +539,23 @@ export function trackGeometry(start, end, startInside, endInside) {
   }
   const a = handle(start, end, startInside);
   const b = handle(end, start, endInside);
-  const segments = Math.max(12, Math.min(128, Math.ceil(distance(start, end) / 30)));
+  const segments = Math.max(12, Math.min(128, Math.ceil(chord / 30)));
   function cubic(t, p0, p1, p2, p3) {
     const u = 1 - t;
     return u ** 3 * p0 + 3 * u ** 2 * t * p1 + 3 * u * t ** 2 * p2 + t ** 3 * p3;
   }
-  return Array.from({ length: segments + 1 }, (_, index) => {
-    const t = index / segments;
+  const samples = new Set(Array.from({length:segments+1},(_,index) => index/segments));
+  if (chord && (fineStart || fineEnd)) {
+    const approach = stationApproachLength(chord);
+    const steps = Math.ceil(approach/2);
+    for (let i = 1; i <= steps; i++) {
+      const t = i/steps*approach/chord;
+      if (fineStart) samples.add(t);
+      if (fineEnd) samples.add(1-t);
+    }
+  }
+  return [...samples].sort((a,b) => a-b)
+    .filter((t,index,ordered) => !index || t-ordered[index-1] > 1e-9).map(t => {
     return {
       lon: cubic(t, start.lon, a.lon, b.lon, end.lon),
       lat: cubic(t, start.lat, a.lat, b.lat, end.lat),

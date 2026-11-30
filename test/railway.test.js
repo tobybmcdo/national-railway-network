@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cities, newWorld, buildProject, buyTrain, findRailPath, routePlan } from '../src/railway.js';
+import { cities, newWorld, buildProject, buyTrain, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
 import { compileServices, getActiveTrains, validateRoute } from '../src/simulation.js';
 import { createSaveStore } from '../src/saves.js';
 
@@ -20,6 +20,177 @@ test('overlap detection checks track lanes, elevations and shared endpoints', as
   assert.equal(overlapsTrackAtSameElevation(first,[track([point(0,4.5),point(100,4.5)])]),false);
   const curvedLane = {...first,trackPaths:[[point(0,0),point(50,20),point(100,0)]]};
   assert.equal(overlapsTrackAtSameElevation(curvedLane,[track([point(50,10),point(50,30)])]),true);
+});
+
+test('routing follows a curved station lane through its selected track connection', async () => {
+  const { closestEndpoint, offsetPoint, parallelTrackPaths, trackSectionGeometry } = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const junction = world.city;
+  const west = offsetPoint(junction,-150,0);
+  const north = offsetPoint(junction,100,150);
+  const track = {id:'track',kind:'track',track:'standard',lanes:3,points:[west,junction]};
+  const start = {...closestEndpoint(junction,[track],1),laneMap:[2]};
+  const station = {id:'station',kind:'station',track:'standard',lanes:1,laneConnection:{},
+    ...trackSectionGeometry(start,{point:north},1,'station')};
+  const lanePoints = station.trackPaths[0];
+  const steps = lanePoints.slice(1).map((point,index) => pathLength([lanePoints[index],point]));
+  assert.ok(Math.max(...steps)-Math.min(...steps) < .001,'The station arc has evenly spaced samples');
+  world.tracks.push(track);
+  world.stations.push(station);
+  const lane = parallelTrackPaths(track)[2];
+  const route = findRailPath(world,station.id,endpoint(lane[0]),{modelId:'diesel'});
+  assert.deepEqual(route.segments.map(segment => segment.itemId),[station.id,track.id]);
+  assert.deepEqual(route.segments[0].points.at(-1),lane.at(-1));
+  assert.ok(route.segments[0].points.length > 2);
+  assert.ok(Math.abs(route.segments[0].length - pathLength(station.trackPaths[0])/2) < .01);
+});
+
+test('station arc limits apply to both radius and total turn', async () => {
+  const { offsetPoint, trackSectionGeometry } = await import('../src/geometry.js');
+  const point = (x,y) => offsetPoint({lat:0,lon:0},x,y);
+  const start = {point:point(0,0),inside:point(-10,0)};
+  const station = (x,y) => trackSectionGeometry(start,{point:point(x,y)},2,'station');
+  assert.ok(station(300,100).curvePercent < 100);
+  assert.ok(station(30,15).curvePercent > 100,'Reject a small radius even with a modest total turn');
+  assert.ok(station(300,500).curvePercent > 100,'Reject a wide curve with a turn over 90 degrees');
+  assert.equal(station(300,0).curvePercent,0);
+});
+
+test('a crossover joins the opposite lanes of compatible track sections', async () => {
+  const {closestEndpoint,crossoverGeometry,offsetPoint,parallelTrackPaths} = await import('../src/geometry.js');
+  const origin = {lat:39,lon:-77};
+  const point = east => offsetPoint(origin,east,0);
+  const makeTrack = (id,points) => ({id,kind:'track',track:'standard',lanes:2,points});
+  const west = makeTrack('west',[point(-100),point(0)]);
+  const east = makeTrack('east',[point(100),point(200)]);
+  const start = closestEndpoint(west.points.at(-1),[west],1,2);
+  const end = closestEndpoint(east.points[0],[east],1,2);
+  const crossover = {...makeTrack('crossover',[]),...crossoverGeometry(start,end)};
+  const [westLane] = parallelTrackPaths(west);
+  const [eastLane,opposite] = parallelTrackPaths(east);
+  assert.deepEqual(crossover.trackPaths[0][0],westLane.at(-1));
+  assert.deepEqual(crossover.trackPaths[0].at(-1),opposite[0]);
+  const world = {...newWorld(cities[0]),tracks:[west,crossover,east]};
+  const train = {modelId:'diesel'};
+  const route = findRailPath(world,endpoint(westLane[0]),endpoint(opposite.at(-1)),train);
+  assert.deepEqual(route.segments.map(segment => segment.itemId),['west','crossover','east']);
+  assert.equal(findRailPath(world,endpoint(westLane[0]),endpoint(eastLane.at(-1)),train),null);
+});
+
+test('a station has at most one platform in each of its track gaps and outside edges', () => {
+  assert.deepEqual(stationPlatformSlots(2,3,[2]),[0,1,2]);
+  assert.deepEqual(stationPlatformSlots(2,2,[0,9,0]),[0,1]);
+  const {world,a} = fixture();
+  const project = {id:'platform-layout',items:[{...a,lanes:2,platforms:4,platformSlots:[0,1,2,3]}]};
+  world.projects = [project];
+  assert.throws(() => buildProject(world,project.id),/platform count/);
+  Object.assign(project.items[0],{platforms:3,platformSlots:[0,1,1]});
+  assert.throws(() => buildProject(world,project.id),/platform count/);
+  project.items[0].platformSlots = [0,1,2];
+  buildProject(world,project.id);
+  assert.deepEqual(world.stations[0].platformSlots,[0,1,2]);
+});
+
+test('platform widths reshape an existing approach and keep station rails evenly spaced', async () => {
+  const {closestEndpoint,distance,offsetPoint,parallelTrackPaths,stationPlatformBlocks,trackSectionGeometry,
+    tracksWithStationApproaches} = await import('../src/geometry.js');
+  const origin = {lat:0,lon:0};
+  const point = east => offsetPoint(origin,east,0);
+  const approach = {id:'approach',kind:'track',lanes:2,points:[point(-180),origin]};
+  const start = closestEndpoint(origin,[approach],1,2);
+  const end = {point:point(180)};
+  for (const [platformWidth,expectedGap] of [['narrow',4.5],['normal',6.5],['wide',9]]) {
+    const layout = {platformWidth,platformSlots:[1]};
+    const station = {id:'station',kind:'station',lanes:2,...layout,...trackSectionGeometry(start,end,2,'station',layout)};
+    const [first,second] = station.trackPaths;
+    assert.ok(Math.abs(distance(first[0],second[0])-expectedGap) < .01);
+    assert.ok(Math.abs(distance(first[15],second[15])-expectedGap) < .01);
+    assert.ok(Math.abs(distance(first.at(-1),second.at(-1))-expectedGap) < .01);
+    const [platform] = stationPlatformBlocks(station);
+    assert.ok(platform.length > 4);
+    assert.ok(Math.abs(distance(platform[0],platform.at(-1))-(expectedGap-2)) < .01);
+    const [adjusted] = tracksWithStationApproaches([approach],[station]);
+    const original = parallelTrackPaths(approach);
+    const reshaped = parallelTrackPaths(adjusted);
+    assert.deepEqual(reshaped.map(path => path.at(-1)),[first[0],second[0]]);
+    assert.deepEqual(reshaped.map(path => path[0]),original.map(path => path[0]));
+    assert.ok(Math.abs(distance(...reshaped.map(path => path[1]))-4.5) < .01);
+    const connection = trackSectionGeometry(closestEndpoint(end.point,[station],1,2),{point:point(480)},2);
+    assert.deepEqual(connection.trackPaths.map(path => path[0]),station.trackPaths.map(path => path.at(-1)));
+    assert.ok(Math.abs(distance(...connection.trackPaths.map(path => path.at(-1)))-4.5) < .01);
+    const settled = connection.points.findIndex(center => distance(end.point,center) > 26);
+    assert.ok(Math.abs(distance(...connection.trackPaths.map(path => path[settled]))-4.5) < .01);
+  }
+});
+
+test('a six-track station keeps two open ends when connected to four tracks', async () => {
+  const {closestEndpoint,distance,offsetPoint,parallelTrackPaths,stationLaneMapping,trackSectionGeometry,
+    tracksWithStationApproaches} = await import('../src/geometry.js');
+  const junction = {lat:0,lon:0};
+  const point = east => offsetPoint(junction,east,0);
+  const approach = {id:'approach',kind:'track',lanes:4,points:[point(-200),junction]};
+  const snap = closestEndpoint(junction,[approach],1,6);
+  const layout = {platformWidth:'wide',platformSlots:[2,4]};
+  for (const atStart of [true,false]) {
+    for (const first of [0,1,2]) {
+      const laneMap = stationLaneMapping(snap,6,atStart,first);
+      const connected = {...snap,laneMap};
+      const free = {point:point(200)};
+      const section = trackSectionGeometry(atStart ? connected : free,atStart ? free : connected,6,'station',layout);
+      const [adjusted] = tracksWithStationApproaches([approach],[section]);
+      const incoming = parallelTrackPaths(adjusted).map(path => path.at(-1));
+      assert.equal(section.trackPaths.length,6);
+      assert.equal(laneMap.filter(lane => lane === null).length,2);
+      const endpoints = section.trackPaths.map(path => atStart ? path[0] : path.at(-1));
+      for (const [index,lane] of laneMap.entries()) {
+        if (lane !== null) assert.deepEqual(endpoints[index],incoming[lane]);
+        else assert.ok(incoming.every(point => distance(endpoints[index],point) > 1));
+      }
+      assert.equal(new Set(endpoints.map(endpoint)).size,6);
+    }
+  }
+});
+
+test('building commits station approach changes and preserves an existing junction', async () => {
+  const {closestEndpoint,offsetPoint,parallelTrackPaths,trackSectionGeometry} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const junction = {lat:0,lon:0};
+  const point = east => offsetPoint(junction,east,0);
+  const common = {track:'standard',power:'none',elevation:'surface',lanes:2};
+  const track = {...common,id:'existing',kind:'track',points:[point(-160),junction]};
+  const layout = {platformWidth:'wide',platformSlots:[1]};
+  const start = closestEndpoint(junction,[track],1,2);
+  const station = {...common,...layout,id:'station',kind:'station',name:'Market',platforms:1,laneConnection:{},
+    ...trackSectionGeometry(start,{point:point(150)},2,'station',layout)};
+  world.tracks = [track,{...track,id:'other',points:[junction,point(200)]}];
+  world.projects = [{id:'project',items:[station]}];
+  const budget = world.budget;
+  assert.throws(() => buildProject(world,'project'),/already has another connection/);
+  assert.equal(world.tracks[0],track);
+  assert.equal(world.budget,budget);
+  world.tracks.pop();
+  buildProject(world,'project');
+  const paths = parallelTrackPaths(world.tracks[0]);
+  assert.deepEqual(paths.map(path => path.at(-1)),station.trackPaths.map(path => path[0]));
+  const plan = findRailPath(world,endpoint(paths[0][0]),station.id,{modelId:'diesel'});
+  assert.deepEqual(plan.segments.map(segment => segment.itemId),['existing','station']);
+});
+
+test('construction accepts twenty-four tracks and twenty-five platform positions', async () => {
+  const {offsetPoint,stationPlatformBlocks,trackSectionGeometry} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const start = {point:world.city};
+  const end = {point:offsetPoint(world.city,120,0)};
+  const layout = {platformWidth:'wide',platformSlots:stationPlatformSlots(24,25)};
+  const station = {id:'advanced-station',name:'Central',kind:'station',track:'standard',power:'none',elevation:'surface',
+    lanes:24,platforms:25,...layout,...trackSectionGeometry(start,end,24,'station',layout)};
+  world.projects = [{id:'advanced',items:[station]}];
+  station.lanes = 25;
+  assert.throws(() => buildProject(world,'advanced'),/construction settings/);
+  station.lanes = 24;
+  buildProject(world,'advanced');
+  assert.equal(world.stations[0].trackPaths.length,24);
+  assert.equal(stationPlatformBlocks(world.stations[0]).length,25);
 });
 
 function fixture() {
@@ -204,6 +375,22 @@ test('curve percentage uses the tightest parallel lane and 100% at a 100 m radiu
   assert.ok(trackCurvePercent({ points: arc(150), trackPaths: [arc(150), arc(90)] }) > 100);
   const turn = offsetPoint(center, 10, 0);
   assert.equal(trackCurvePercent({ points: [center, turn, center] }), Infinity);
+});
+
+test('short snapped tracks curve along their full length', async () => {
+  const {offsetPoint,trackCurvePercent,trackSectionGeometry} = await import('../src/geometry.js');
+  const origin = {lat:0,lon:0};
+  const point = (east,north) => offsetPoint(origin,east,north);
+  const start = {point:origin,inside:point(-10,0)};
+  const end = {point:point(90,90)};
+  for (const target of [end,{...end,inside:point(90,100)},{point:point(170,170)}]) {
+    for (const path of trackSectionGeometry(start,target,2).trackPaths) {
+      const curvature = path.slice(2).map((_,index) => trackCurvePercent({points:path.slice(index,index+3)}));
+      assert.ok(Math.min(...curvature) > 50);
+      assert.ok(Math.max(...curvature)-Math.min(...curvature) < 1);
+    }
+  }
+  assert.deepEqual(trackSectionGeometry({point:origin},end,1).points,[origin,end.point]);
 });
 
 test('station dimensions are at map scale and connected tracks follow the endpoint tangent', async () => {

@@ -90,9 +90,43 @@ app.whenReady().then(async () => {
   })()`);
   assert.deepEqual(backgroundPaints,[2,4,6,8],
     'Train frames reuse the basemap and labels, layers and viewport changes redraw both');
+  const pathRebuilds = await run(`(async () => {
+    const {drawMap} = await import('./map.js');
+    const {offsetPoint,trackSectionGeometry} = await import('./geometry.js');
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed;left:-1000px;width:300px;height:130px';
+    document.body.append(canvas);
+    const camera = {center:{lat:0,lon:0},zoom:1};
+    const point = east => offsetPoint(camera.center,east,0);
+    const layout = {platformSlots:[1,3,5],platformWidth:'wide'};
+    const station = {kind:'station',id:'station',lanes:6,...layout,
+      ...trackSectionGeometry({point:point(-100)},{point:point(100)},6,'station',layout)};
+    const world = {tracks:[],stations:[station],layers:{cities:false,terrain:false}};
+    const lineTo = Path2D.prototype.lineTo;
+    let calls = 0;
+    Path2D.prototype.lineTo = function (...args) {
+      calls++;
+      return lineTo.apply(this,args);
+    };
+    try {
+      drawMap(canvas,camera,world);
+      const initial = calls;
+      calls = 0;
+      drawMap(canvas,camera,world);
+      const stationary = calls;
+      calls = 0;
+      drawMap(canvas,{...camera,center:point(20)},world);
+      return [initial,stationary,calls];
+    } finally {
+      Path2D.prototype.lineTo = lineTo;
+      canvas.remove();
+    }
+  })()`);
+  assert.ok(pathRebuilds[0] > 500,'The fixture uses dense station rails and platform outlines');
+  assert.deepEqual(pathRebuilds.slice(1),[0,0],'Station paths are reused across frames and camera movement');
   const trackPixels = await run(`(async () => {
     const {drawMap} = await import('./map.js');
-    const {createProjection} = await import('./geometry.js');
+    const {closestEndpoint,createProjection,trackSectionGeometry} = await import('./geometry.js');
     const camera = {center:{lat:0,lon:0},zoom:1};
     const canvas = document.createElement('canvas');
     canvas.style.cssText = 'position:fixed;left:-1000px;width:160px;height:100px';
@@ -124,6 +158,26 @@ app.whenReady().then(async () => {
       const connection = {item:{trackPaths:[track(45).points,track(58).points]},atStart:false,laneMap:[1]};
       drawMap(canvas,camera,empty,{laneConnections:[connection]});
       const dots = [pixel(136,45),pixel(136,58)];
+      const stationPoints = track(50).points;
+      const layout = {platformSlots:[1],platformWidth:'wide'};
+      const station = {id:'test-station',kind:'station',lanes:2,...layout,
+        ...trackSectionGeometry({point:stationPoints[0]},{point:stationPoints[1]},2,'station',layout)};
+      drawMap(canvas,camera,empty,{preview:station});
+      const stationPreview = [pixel(25,50),pixel(60,50),pixel(134,50)];
+      drawMap(canvas,camera,{...empty,stations:[station]});
+      const stationBuilt = [pixel(25,50),pixel(60,50),pixel(134,50)];
+      const approach = {...track(50,4,60),id:'station-approach',lanes:2};
+      const join = closestEndpoint(approach.points.at(-1),[approach],1,2);
+      const joinedStation = {...station,...trackSectionGeometry(join,{point:stationPoints[1]},2,'station',layout)};
+      const sampleApproach = () => [19,20,21].map(x => pixel(x,48));
+      const sampleTrackEnd = () => [...ctx.getImageData(Math.round(51*dpi),Math.round(41*dpi),
+        Math.round(6*dpi),Math.round(17*dpi)).data];
+      drawMap(canvas,camera,{...empty,tracks:[approach]});
+      const approachBefore = sampleApproach();
+      const endBefore = sampleTrackEnd();
+      drawMap(canvas,camera,{...empty,tracks:[approach]},{drafts:[joinedStation]});
+      const approachAfter = sampleApproach();
+      const endReshaped = sampleTrackEnd().some((channel,index) => channel !== endBefore[index]);
       const city = {lat:38.9072,lon:-77.0369};
       const cityCamera = {center:city,zoom:1};
       const cityProjection = createProjection(city,1,160,100);
@@ -132,7 +186,7 @@ app.whenReady().then(async () => {
       ]};
       drawMap(canvas,cityCamera,{...empty,tracks:[cityTrack],layers:{...empty.layers,cities:true}});
       const cityOverTrack = pixel(80,50);
-      return {solid,backing,continuous,joined,mixed,cityOverTrack,dots};
+      return {solid,backing,continuous,joined,mixed,cityOverTrack,dots,stationPreview,stationBuilt,approachBefore,approachAfter,endReshaped};
     } finally {
       canvas.remove();
     }
@@ -142,6 +196,10 @@ app.whenReady().then(async () => {
       'Built, draft and preview track strokes are solid white');
   }
   assert.deepEqual(trackPixels.backing,[24,33,43,255],'Independently placed tracks share a dark backing');
+  assert.deepEqual(trackPixels.stationPreview,Array(3).fill([228,185,107,255]),'The preview platform reaches both station endpoints');
+  assert.deepEqual(trackPixels.stationBuilt,Array(3).fill([145,180,199,255]),'The built platform reaches both station endpoints');
+  assert.deepEqual(trackPixels.approachAfter,trackPixels.approachBefore,'The station backing keeps the adjoining rails visible');
+  assert.ok(trackPixels.endReshaped,'A station draft reshapes nearby pixels on the existing approach track');
   assert.deepEqual(trackPixels.joined,trackPixels.continuous,'Dimmed sections and adjacent rails render as a uniform track');
   assert.ok(trackPixels.mixed.every(([red]) => red > 80),'A dimmed rail stays visible up to its active connection');
   assert.deepEqual(trackPixels.cityOverTrack,[185,205,218,255],'The city marker draws above a track');
@@ -220,7 +278,10 @@ app.whenReady().then(async () => {
     } finally { web.debugger.detach(); }
   }
   const mapClick = (x,y) => mapPointer(x,y,'mousePressed','mouseReleased');
-  const mapMove = (x,y) => mapPointer(x,y,'mouseMoved');
+  const mapMove = async (x,y) => {
+    await mapPointer(x,y,'mouseMoved');
+    await run('new Promise(requestAnimationFrame)');
+  };
 
   await waitFor('.slots');
   assert.ok(await run(`(async () => {
@@ -279,7 +340,9 @@ app.whenReady().then(async () => {
   assert.ok(await hasOverview('.city-map'), 'City picker renders the U.S. outline');
   await click('Create World');
   await waitFor('#viewport');
-  for (const name of ['Population','Metrics','Finances','Help']) {
+  assert.ok(await run(`!document.querySelector('#budget') &&
+    ![...document.querySelectorAll('.toolbar button')].some(button => button.textContent === 'Finances')`));
+  for (const name of ['Population','Metrics','Help']) {
     await click(name,'.toolbar');
     assert.equal(await run(`!!document.querySelector(${JSON.stringify(tool(name))})`),false);
   }
@@ -299,16 +362,120 @@ app.whenReady().then(async () => {
     assert.equal(await backgroundOf(topButton),'rgba(0, 0, 0, 0)');
   } finally { web.debugger.detach(); }
   await click('Build','.toolbar');
+  const closeBuild = '[aria-label="Close Build"]';
+  assert.equal(await backgroundOf(closeBuild),'rgba(0, 0, 0, 0)');
+  const closeBox = await run(`document.querySelector(${JSON.stringify(closeBuild)}).getBoundingClientRect().toJSON()`);
+  assert.equal(closeBox.width,closeBox.height,'The close button is square');
+  assert.ok(closeBox.width >= 32,'The close button has a larger hit area');
+  web.debugger.attach('1.3');
+  try {
+    await web.debugger.sendCommand('Input.dispatchMouseEvent',{
+      type:'mouseMoved',x:Math.round(closeBox.left+closeBox.width/2),y:Math.round(closeBox.top+closeBox.height/2),
+    });
+    const hover = await run(`(async () => {
+      const button = document.querySelector(${JSON.stringify(closeBuild)});
+      const style = getComputedStyle(button);
+      const duration = style.transitionDuration;
+      const centered = ['::before','::after'].every(part => {
+        const icon = getComputedStyle(button,part);
+        return icon.top === '16px' && icon.left === '16px' && icon.translate === '-50% -50%';
+      });
+      await Promise.all(button.getAnimations().map(animation => animation.finished));
+      return {background:style.backgroundColor,duration,centered};
+    })()`);
+    assert.deepEqual(hover,{background:'rgba(185, 205, 218, 0.12)',duration:'0.16s',centered:true});
+    await web.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:0,y:100});
+  } finally { web.debugger.detach(); }
+  await click('Build','.toolbar');
+  assert.ok(await run(`!document.querySelector('section[aria-label=Build]') &&
+    !document.querySelector('.map').classList.contains('placing')`),'The toolbar closes Build and cancels placement');
+  await click('Build','.toolbar');
   await click('Projects','.toolbar');
+  assert.ok(await run(`(() => {
+    const content = document.querySelector('section[aria-label=Build] .content');
+    const [project,modes] = content.children;
+    const [track,station,crossover,remove,advanced] = modes.children;
+    const square = button => button.offsetWidth === button.offsetHeight;
+    const row = modes.getBoundingClientRect();
+    const leftGap = track.getBoundingClientRect().left - row.left;
+    const rightGap = row.right - advanced.getBoundingClientRect().right;
+    const controls = [...modes.children].map(control => control.getBoundingClientRect());
+    const gap = parseFloat(getComputedStyle(modes).columnGap);
+    const fixedSpacing = controls.slice(1).every((control,index) =>
+      Math.abs(control.left-controls[index].right-gap) < .1);
+    return project.textContent.startsWith('Project') && track.textContent === 'Track' &&
+      station.textContent === 'Station' && crossover.getAttribute('aria-label') === 'Add crossover' &&
+      remove.getAttribute('aria-label') === 'Delete' && advanced.textContent === 'ADVANCED' &&
+      square(crossover) && square(remove) &&
+      [track,station,remove].every(button => button.offsetHeight === crossover.offsetHeight) &&
+      leftGap > 0 && Math.abs(leftGap-rightGap) < 1 && fixedSpacing &&
+      advanced.getBoundingClientRect().left > remove.getBoundingClientRect().right;
+  })()`),'Build orders the project selector, modes, and compact Advanced toggle');
   const toolFits = name => run(`(() => {
     const content = document.querySelector(${JSON.stringify(tool(name)+' .content')});
     return content.scrollHeight <= content.clientHeight && content.scrollWidth <= content.clientWidth;
   })()`);
+  const dropdownChecks = await run(`(async () => {
+    const control = document.querySelector('[aria-label="Next Electrification option"]').parentElement;
+    const select = control.querySelector('select');
+    const caption = control.querySelector('span');
+    const [previous,next] = control.querySelectorAll('button');
+    const rect = node => node.getBoundingClientRect();
+    const aligned = rect(caption).right <= rect(previous).left && rect(previous).right <= rect(select).left &&
+      rect(select).right <= rect(next).left && rect(caption).top < rect(select).bottom;
+    const ctx = document.createElement('canvas').getContext('2d');
+    const style = getComputedStyle(select);
+    ctx.font = style.fontSize + ' ' + style.fontFamily;
+    const longest = Math.max(...[...select.options].map(option => ctx.measureText(option.text).width));
+    const compact = rect(select).width >= longest && rect(select).width <= longest + 42;
+    const captionWidth = ctx.measureText(caption.textContent).width * parseFloat(getComputedStyle(caption).fontSize) / parseFloat(style.fontSize);
+    control.style.width = (captionWidth + 87) + 'px';
+    const prioritizesLabel = rect(caption).width >= captionWidth && rect(select).width < longest &&
+      style.textOverflow === 'ellipsis';
+    control.style.width = '';
+    const smallerFont = parseFloat(style.fontSize) < parseFloat(getComputedStyle(caption).fontSize);
+    const arrowStyle = getComputedStyle(next);
+    const matchesClose = arrowStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+      arrowStyle.transitionDuration === getComputedStyle(document.querySelector('.tool-close')).transitionDuration;
+    const events = [];
+    for (const type of ['input','change']) select.addEventListener(type,() => events.push(type));
+    select.options[1].disabled = true;
+    next.click();
+    const advanced = select.value === 'third rail' && !next.disabled && select.title === 'Third rail';
+    next.click();
+    const wrapsForward = select.value === 'none';
+    previous.click();
+    const wrapsBackward = select.value === 'third rail';
+    next.click();
+    select.options[1].disabled = false;
+    return {aligned,compact,prioritizesLabel,smallerFont,matchesClose,advanced,wrapsForward,wrapsBackward,events};
+  })()`);
+  assert.deepEqual(dropdownChecks,{
+    aligned:true,compact:true,prioritizesLabel:true,smallerFont:true,matchesClose:true,
+    advanced:true,wrapsForward:true,wrapsBackward:true,
+    events:['input','change','input','change','input','change','input','change'],
+  },'Dropdown arrows skip disabled options and run the same handlers as the menu');
+  assert.ok(await run(`(() => {
+    const plus = document.querySelector('[aria-label="Increase Parallel tracks"]');
+    const minus = document.querySelector('[aria-label="Decrease Parallel tracks"]');
+    const input = plus.parentElement.querySelector('input[type=number]');
+    if (!input || !minus.disabled || plus.textContent !== '+' || minus.textContent !== '−') return false;
+    plus.click();
+    const increased = input.value === '2';
+    input.value = '6';
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    const typed = plus.disabled && input.validity.valid;
+    minus.click();
+    const decreased = input.value === '5';
+    input.value = '1';
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    return increased && typed && decreased && minus.disabled;
+  })()`),'Numeric controls accept typing and step within their limits');
   assert.ok(await toolFits('Build'),'Build opens without scrolling');
   assert.ok(await toolFits('Projects'),'Projects opens without scrolling');
   assert.ok(await run(`[...document.querySelector('section[aria-label=Build] .content').childNodes]
     .every(node => node.nodeType !== Node.TEXT_NODE || !node.textContent.trim())`),
-    'Track mode omits the station-only button without rendering placeholder text');
+    'Track mode omits the placement button without rendering placeholder text');
   const fieldColumns = await run(`(async () => {
     const panel = document.querySelector('section[aria-label=Build]');
     const fields = panel.querySelector('.fields');
@@ -609,12 +776,100 @@ app.whenReady().then(async () => {
   await click('City','.map-controls');
   await click('Build','.toolbar');
   await click('Station',tool('Build'));
+  assert.ok(await run(`(() => {
+    const labels = [...document.querySelectorAll('section[aria-label=Build] .fields label')];
+    const tracks = labels.find(label => label.firstElementChild.textContent === 'Parallel tracks');
+    const platforms = labels[labels.indexOf(tracks)+1];
+    const tracksRow = tracks.parentElement.getBoundingClientRect();
+    const platformsRow = platforms.parentElement.getBoundingClientRect();
+    return platforms.firstElementChild.textContent === 'Platforms' &&
+      platformsRow.left === tracksRow.left && platformsRow.top >= tracksRow.bottom;
+  })()`),'Platforms is directly below Parallel tracks');
+  await field('Parallel tracks','2',tool('Build'));
+  assert.deepEqual(await run(`(() => {
+    const layout = document.querySelector('.platform-layout');
+    const platforms = layout.parentElement.previousElementSibling.querySelector('input');
+    layout.querySelector('[aria-label="Between tracks 1 and 2"]').click();
+    return [platforms.max,platforms.value,layout.querySelectorAll('button').length,
+      layout.querySelector('[aria-label="Between tracks 1 and 2"]').getAttribute('aria-pressed')];
+  })()`),['3','2',3,'true'],'Two tracks provide three platform positions, and selecting a position updates the count');
+  await field('Parallel tracks','1',tool('Build'));
+  await run(`document.querySelector('.platform-layout [aria-label="Left of track 1"]').click()`);
+  assert.deepEqual(await run(`[...document.querySelectorAll('.platform-layout button[aria-pressed=true]')]
+    .map(button => button.getAttribute('aria-label'))`),['Right of track 1']);
   assert.ok(await buttonsUseBundledFont(), 'In-game buttons use the bundled font');
-  for (const [name,x] of [['West Station',300],['East Station',575]]) {
-    await field('Station name',name,tool('Build'));
-    await click('Place on map',tool('Build'));
-    await mapClick(x,300);
+  assert.ok(await run(`
+    document.querySelector('.map').classList.contains('placing') &&
+    ![...document.querySelectorAll('section[aria-label=Build] button')].some(button => button.textContent === 'Place on map')
+  `),'The Station tab enables placement automatically');
+  const toggleBuildAdvanced = () => run("document.querySelector('.build-advanced input').click()");
+  const advancedIsOn = () => run("document.querySelector('.build-advanced input[role=switch]')?.checked");
+  const gauge = () => run(`(() => {
+    const label = [...document.querySelectorAll('section[aria-label=Build] label')]
+      .find(node => node.firstElementChild?.textContent === 'Track Gauge');
+    return label ? [...label.querySelector('select').options].map(option => option.text) : null;
+  })()`);
+  assert.equal(await gauge(),null,'Basic Station mode hides track gauge');
+  await toggleBuildAdvanced();
+  assert.deepEqual(await gauge(),['Standard','Narrow']);
+  await field('Parallel tracks','4',tool('Build'));
+  assert.deepEqual(await run(`(() => {
+    const layout = document.querySelector('.platform-layout');
+    const count = label => [...document.querySelectorAll('section[aria-label=Build] label')]
+      .find(node => node.firstElementChild?.textContent === label).querySelector('input');
+    return [count('Parallel tracks').max,count('Platforms').max,layout.querySelectorAll('button').length];
+  })()`),['4','5',5],'Advanced stations are capped at four tracks and five platforms');
+  await click('Track',tool('Build'));
+  assert.deepEqual(await gauge(),['Standard','Narrow']);
+  await field('Parallel tracks','24',tool('Build'));
+  assert.ok(await run("document.querySelector('section[aria-label=Build] input[type=number][max=\"24\"]').value === '24'"));
+  await click('Station',tool('Build'));
+  assert.ok(await run("document.querySelector('section[aria-label=Build] input[type=number][max=\"4\"]').value === '4'"));
+  await toggleBuildAdvanced();
+  assert.equal(await gauge(),null);
+  assert.ok(await run("document.querySelector('section[aria-label=Build] input[type=number][max=\"4\"]').value === '4'"));
+  await field('Parallel tracks','1',tool('Build'));
+  const stationNameField = () => run("!!document.querySelector('section[aria-label=Build] input[type=text]')");
+  const localStationName = await run(`(async () => {
+    const {createProjection} = await import('./geometry.js');
+    const {stationAreaName} = await import('./station-names.js');
+    const canvas = document.querySelector('.map');
+    const projection = createProjection({lat:38.9072,lon:-77.0369},.024,canvas.clientWidth,canvas.clientHeight);
+    return stationAreaName(projection.unproject({x:575,y:300}),window.railwayMap.readTile);
+  })()`);
+  assert.ok(!localStationName.includes('°'),'The station location has a nearby offline place name');
+  assert.equal(await stationNameField(),false,'Basic Build hides the station name field');
+  assert.equal(await advancedIsOn(),false,'Advanced starts with the switch off');
+  for (const [name,start,end] of [['West Station',297,303],['',572,578]]) {
+    if (name) {
+      await toggleBuildAdvanced();
+      assert.equal(await advancedIsOn(),true);
+      assert.ok(await stationNameField(),'Advanced reveals the station name field');
+      await field('Platform width','wide',tool('Build'));
+      await field('Station name',name,tool('Build'));
+    } else {
+      await toggleBuildAdvanced();
+      assert.equal(await advancedIsOn(),false);
+      assert.equal(await stationNameField(),false,'Turning Advanced off hides the station name field again');
+    }
+    await mapClick(start,300);
+    await mapMove(start+40,300);
+    assert.ok(await run(`
+      !document.querySelector('.track-readout').hidden &&
+      document.querySelector('.track-readout').classList.contains('too-tight')
+    `),'The station readout warns when endpoints are too far apart');
+    await mapClick(start+40,300);
+    assert.match(await run("document.querySelector('#notice').textContent"), /98 ft to 3,937 ft/);
+    await mapMove(end,300);
+    assert.ok(await run(`
+      !document.querySelector('.track-readout').hidden &&
+      !document.querySelector('.track-readout').classList.contains('too-tight') &&
+      /^[\\d,]+ ft$/.test(document.querySelector('.track-readout').textContent)
+    `),'The station preview shows the measured length beside the pointer');
+    await mapClick(end,300);
+    await waitFor('.placement:not([hidden]):not(:has(button))');
     assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
+    assert.match(await run("document.querySelector('.placement').textContent"), /station start point/);
   }
   await click('Track',tool('Build'));
   assert.ok(await run(`
@@ -636,6 +891,24 @@ app.whenReady().then(async () => {
   assert.ok(hoverDots.includes(5),'A larger translucent dot appears before clicking a snapped track end');
   await run('window.restoreHoverProbe()');
   await mapClick(303,300);
+  const previewUpdates = await run(`(async () => {
+    const canvas = document.querySelector('.map');
+    const readout = document.querySelector('.track-readout');
+    const rect = canvas.getBoundingClientRect();
+    let changes = 0;
+    const countChanges = records => { changes += records.length; };
+    const updates = new MutationObserver(countChanges);
+    updates.observe(readout,{childList:true});
+    try {
+      for (let x = 350; x < 366; x++) {
+        canvas.dispatchEvent(new PointerEvent('pointermove',{clientX:rect.left+x,clientY:rect.top+300}));
+      }
+      await new Promise(requestAnimationFrame);
+      countChanges(updates.takeRecords());
+      return {changes,left:readout.offsetLeft};
+    } finally { updates.disconnect(); }
+  })()`);
+  assert.deepEqual(previewUpdates,{changes:1,left:379},'A burst of pointer events builds only the latest preview');
   await mapMove(303,305);
   const tight = await run(`(() => {
     const readout = document.querySelector('.track-readout');
@@ -643,15 +916,16 @@ app.whenReady().then(async () => {
       left:readout.offsetLeft,top:readout.offsetTop};
   })()`);
   assert.ok(tight.visible);
-  assert.match(tight.text,/^\d+ m · Curve \d+%$/);
+  assert.match(tight.text,/^[\d,]+ ft · Curve \d+% · Curve limit \d+ mph$/);
+  assert.ok(Number(tight.text.match(/(\d+) mph/)[1]) < 21,'Tight curves have a lower estimated speed than a 100 m radius');
   assert.equal(tight.color,'rgb(162, 37, 45)');
   assert.deepEqual([tight.left,tight.top],[317,319]);
   await mapMove(460,300);
   assert.ok(await run(`
     !document.querySelector('.track-readout').hidden &&
     !document.querySelector('.track-readout').classList.contains('too-tight') &&
-    /^\\d+\\.\\d+ km$/.test(document.querySelector('.track-readout').textContent)
-  `),'The straight preview shows only length and uses the normal color');
+    /^\\d+\\.\\d+ mi · No curve limit$/.test(document.querySelector('.track-readout').textContent)
+  `),'The straight preview has no curve speed limit and uses the normal color');
   await mapClick(572,300);
   const constructionShortcut = (redo = false) => run(`window.dispatchEvent(new KeyboardEvent('keydown',{
     key:${redo ? "'Z'" : "'z'"},ctrlKey:true,shiftKey:${redo},cancelable:true,
@@ -660,6 +934,17 @@ app.whenReady().then(async () => {
     document.querySelector('.track-readout').hidden &&
     document.querySelector('.placement').textContent.includes('start point')
   `),'Finishing a track immediately readies the next placement');
+  await click('Station',tool('Build'));
+  await mapClick(297,304);
+  await mapClick(303,304);
+  await waitFor('.placement:not([hidden]):not(:has(button))');
+  await click('Projects','.toolbar');
+  await click('Details',tool('Projects'));
+  assert.equal(await run(`[...document.querySelectorAll('section[aria-label=Projects] .entry strong')]
+    .filter(node => node.textContent === 'West Station').length`),2,'Nearby stations use the same project item name');
+  await click('Projects','.toolbar');
+  await constructionShortcut();
+  await click('Track',tool('Build'));
   await mapClick(303,300);
   await mapClick(572,300);
   assert.match(await run("document.querySelector('#notice').textContent"),/Tracks overlap at the same elevation/);
@@ -668,15 +953,77 @@ app.whenReady().then(async () => {
   await constructionShortcut(true);
   assert.match(await run("document.querySelector('#notice').textContent"),/change redone/);
   await constructionShortcut();
+  await field('Parallel tracks','2',tool('Build'));
+  await mapClick(360,400);
+  await mapClick(420,400);
+  await mapClick(500,400);
+  await mapClick(570,400);
+  await run("document.querySelector('[aria-label=\"Add crossover\"]').click()");
+  await mapClick(420,400);
+  await mapClick(500,400);
+  assert.match(await run("document.querySelector('#notice').textContent"),/Added to/);
+  await run("document.querySelector('section[aria-label=Build] [aria-label=\"Delete\"]').click()");
+  await mapClick(460,400);
+  assert.match(await run("document.querySelector('#notice').textContent"),/Removed from the draft/);
+  for (let index = 0; index < 4; index++) await constructionShortcut();
+  await click('Track',tool('Build'));
+  await field('Parallel tracks','2',tool('Build'));
+  await mapClick(360,400);
+  await mapClick(570,400);
+  await click('Station',tool('Build'));
+  await field('Parallel tracks','4',tool('Build'));
+  assert.deepEqual(await run(`['Parallel tracks','Platforms'].map(name => [...document.querySelectorAll('section[aria-label=Build] label')]
+    .find(label => label.firstElementChild?.textContent === name).querySelector('input').max)`),['4','5']);
+  await mapClick(590,400);
+  await mapClick(570,400);
+  assert.deepEqual(await run(`(() => {
+    const label = [...document.querySelectorAll('section[aria-label=Build] label')]
+      .find(label => label.firstElementChild?.textContent === 'Station track group');
+    const control = label.querySelector('select');
+    return [control.selectedOptions[0].text,[...control.options].map(option => option.text)];
+  })()`),['Tracks 2–3',['Tracks 1–2','Tracks 2–3','Tracks 3–4']]);
+  await field('Station track group','2',tool('Build'));
+  await click('Place station',tool('Build'));
+  await waitFor('.placement:not([hidden]):not(:has(button))');
+  assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
+  await constructionShortcut();
+  await constructionShortcut();
+  await click('Track',tool('Build'));
   await field('Parallel tracks','6',tool('Build'));
   await mapClick(360,400);
   await mapClick(570,400);
+  await click('Station',tool('Build'));
+  assert.equal(await run(`[...document.querySelectorAll('section[aria-label=Build] label')]
+    .find(label => label.firstElementChild?.textContent === 'Parallel tracks').querySelector('input').value`),'4');
+  await toggleBuildAdvanced();
+  await field('Station name','',tool('Build'));
+  await field('Parallel tracks','2',tool('Build'));
+  await mapClick(570,400);
+  assert.ok(await run(`![...document.querySelectorAll('section[aria-label=Build] h3')]
+    .some(heading => heading.textContent === 'Start connections')`),'Snapping to a multi-track start needs no Build controls');
+  await mapMove(575,407);
+  assert.ok(await run(`
+    !document.querySelector('.track-readout').hidden &&
+    document.querySelector('.track-readout').classList.contains('too-tight') &&
+    document.querySelector('.track-readout').textContent.includes('Curve')
+  `),'A tight station curve warns beside the pointer');
+  await mapClick(575,407);
+  assert.match(await run("document.querySelector('#notice').textContent"), /Station curve is too tight/);
+  await run("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");
+  await mapClick(590,400);
+  await mapClick(570,400);
+  await field('Track pair','3',tool('Build'));
+  await click('Place station',tool('Build'));
+  await waitFor('.placement:not([hidden]):not(:has(button))');
+  assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
+  await constructionShortcut();
+  await click('Track',tool('Build'));
   await field('Parallel tracks','1',tool('Build'));
   await mapClick(690,400);
   await mapClick(570,400);
   assert.ok(await run(`[...document.querySelectorAll('section[aria-label=Build] h3')]
     .some(heading => heading.textContent === 'End connections')`));
-  await field('New track 1','5',tool('Build'));
+  await field('New track 1','6',tool('Build'));
   await click('Place track',tool('Build'));
   assert.match(await run("document.querySelector('#notice').textContent"), /Added to/);
   await constructionShortcut();
@@ -744,7 +1091,6 @@ app.whenReady().then(async () => {
   assert.deepEqual(projectStrokes,[[.35],[1],[.35],[1]],'Changing projects dims and restores the previous project track');
   await click('×',tool('Build'));
   assert.ok(await run("!document.querySelector('.map').classList.contains('placing')"));
-  await click('Projects','.toolbar');
   await click('All projects',tool('Projects'));
   await click('Details',tool('Projects'));
   const draftItems = () => run("document.querySelectorAll('section[aria-label=Projects] .entry').length");
@@ -756,17 +1102,17 @@ app.whenReady().then(async () => {
   await constructionShortcut(true);
   assert.equal(await draftItems(),2);
   await constructionShortcut();
-  const balanceBeforeConstruction = await run("document.querySelector('#budget').textContent");
+  assert.ok(await run(`!document.querySelector('section[aria-label=Projects]').textContent.includes('$')`));
   await click('Build project',tool('Projects'));
   assert.match(await run("document.querySelector('#notice').textContent"), /Project built/);
-  const balanceAfterConstruction = await run("document.querySelector('#budget').textContent");
   await constructionShortcut();
   assert.equal(await draftItems(),3);
-  assert.equal(await run("document.querySelector('#budget').textContent"),balanceBeforeConstruction);
   await constructionShortcut(true);
-  assert.equal(await run("document.querySelector('#budget').textContent"),balanceAfterConstruction);
+  assert.ok(await run(`![...document.querySelectorAll('section[aria-label=Projects] button')]
+    .some(button => button.textContent === 'Build project')`),'Redo finishes construction again');
   await click('Trains','.toolbar');
-  await click('Buy',tool('Trains')+' .entry');
+  assert.ok(await run(`!document.querySelector('section[aria-label=Trains]').textContent.includes('$')`));
+  await click('Add',tool('Trains')+' .entry');
   await click('Routes','.toolbar');
   await click('Create route',tool('Routes'));
   const branchGroupOptions = () => run(`(() => {
@@ -823,8 +1169,8 @@ app.whenReady().then(async () => {
   await field('Symbol text','A',tool('Routes'));
   await field('Symbol shape','Diamond',tool('Routes'));
   await click('Stops',tool('Routes'));
-  for (const name of ['West Station','East Station']) {
-    const id = await run(`[...document.querySelectorAll('select option')].find(e => e.textContent === '${name}').value`);
+  for (const name of ['West Station',localStationName]) {
+    const id = await run(`[...document.querySelectorAll('select option')].find(e => e.textContent === ${JSON.stringify(name)}).value`);
     await field('Add stop',id,tool('Routes'));
     await click('Add',tool('Routes'));
   }
@@ -855,6 +1201,31 @@ app.whenReady().then(async () => {
   await run("[...document.querySelectorAll('section[aria-label=Map] label')].find(label => label.textContent.trim() === 'Terrain relief').querySelector('input').click()");
   await toggleLayer('Land-use colors');
   await click('Settings','.toolbar');
+  const settingSwitch = (label,operation) => run(`[...document.querySelectorAll('section[aria-label=Settings] label')]
+    .find(item => item.textContent === ${JSON.stringify(label)}).querySelector('[role=switch]').${operation}`);
+  const financesEnabled = () => settingSwitch('Finances','checked');
+  const toggleFinances = () => settingSwitch('Finances','click()');
+  const unitsSwitch = operation => run(`document.querySelector('[aria-label="Use imperial units"]').${operation}`);
+  const unitMode = () => run(`[...document.querySelectorAll('.units-toggle span')]
+    .find(label => getComputedStyle(label).fontWeight === '650').textContent`);
+  assert.ok(await run(`(() => {
+    const [metric,switchInput,imperial] = document.querySelector('.units-toggle').children;
+    return metric.textContent === 'Metric' && imperial.textContent === 'Imperial' &&
+      metric.getBoundingClientRect().right < switchInput.getBoundingClientRect().left &&
+      switchInput.getBoundingClientRect().right < imperial.getBoundingClientRect().left;
+  })()`),'Metric and Imperial flank the units switch');
+  assert.equal(await unitsSwitch('checked'),true);
+  assert.equal(await unitMode(),'Imperial');
+  assert.match(await run("document.querySelector('section[aria-label=Trains] .entry').textContent"),/93 mph.*164 ft/);
+  await unitsSwitch('click()');
+  assert.equal(await unitMode(),'Metric');
+  assert.match(await run("document.querySelector('section[aria-label=Trains] .entry').textContent"),/150 km\/h.*50 m/);
+  assert.equal(await financesEnabled(),false);
+  await toggleFinances();
+  assert.equal(await financesEnabled(),true);
+  await toggleFinances();
+  assert.equal(await financesEnabled(),false);
+  await toggleFinances();
   await click('Create autosave now',tool('Settings'));
   await waitFor('section[aria-label=Settings] .entry');
   assert.deepEqual(await run(`[...document.querySelectorAll('section[aria-label=Settings] .content > .map-credit:last-child a')]
@@ -868,6 +1239,14 @@ app.whenReady().then(async () => {
   await writeFile(reloadSignal,'desktop smoke reload');
   await reloaded;
   await waitFor('#viewport');
+  await click('Settings','.toolbar');
+  assert.equal(await financesEnabled(),true,'The Finances preference survives a reload');
+  assert.equal(await unitsSwitch('checked'),false,'Metric units survive a reload');
+  assert.equal(await unitMode(),'Metric','Settings shows the restored unit system');
+  await click('Settings','.toolbar');
+  await click('Stations','.toolbar');
+  assert.match(await run("document.querySelector('section[aria-label=Stations] .entry').textContent"),/\d+ m · standard gauge/);
+  await click('Stations','.toolbar');
   await click('Routes','.toolbar');
   assert.match(await run("document.querySelector('section[aria-label=Routes]').textContent"),/Main Line/);
   assert.equal((await store.load(1)).routes.length,0,'The reload checkpoint leaves the manual save intact');
@@ -876,8 +1255,14 @@ app.whenReady().then(async () => {
   const saved = await store.load(1);
   assert.equal(saved.city.name,'Washington, D.C.');
   assert.equal(saved.stations.length,2);
+  assert.deepEqual(saved.stations.map(station => station.platformSlots),[[1],[1]]);
+  assert.deepEqual(saved.stations.map(station => station.platformWidth),['wide','wide']);
+  assert.deepEqual(saved.stations.map(station => station.name),['West Station',localStationName]);
   assert.equal(saved.tracks.length,1);
   assert.equal(saved.fleet.length,1);
+  assert.equal(saved.budget,250000000,'Construction and fleet changes leave the stored balance alone');
+  assert.equal(saved.financesEnabled,true);
+  assert.equal(saved.units,'metric');
   assert.equal(saved.routes[0].name,'Main Line');
   assert.equal(saved.routes[0].shape,'Diamond');
   assert.equal(saved.routes[0].color,'#123456');

@@ -1,5 +1,8 @@
-import { distance, parallelTrackPaths } from './geometry.js';
+import { distance, parallelTrackPaths, stationPlatformWidths, tracksWithStationApproaches } from './geometry.js';
+import { formatLength } from './units.js';
 export { distance };
+
+export const maximumTrackLanes = 24;
 
 export const cities = [
   ['Washington, D.C.', -77.0369, 38.9072],
@@ -42,9 +45,30 @@ export function projectCost(project) {
   });
 }
 
-function validateItem(item) {
+const minimumStationLength = 30;
+const maximumStationLength = 1200;
+export function stationLengthRange(units) {
+  return `${formatLength(minimumStationLength,units)} to ${formatLength(maximumStationLength,units)}`;
+}
+
+export function validStationLength(length) {
+  return Number.isFinite(length) && length >= minimumStationLength && length <= maximumStationLength;
+}
+
+export function stationPlatformSlots(lanes,count,selected = []) {
+  const slots = [...new Set(selected)].filter(slot => Number.isInteger(slot) && slot >= 0 && slot <= lanes).slice(0,count);
+  const available = Array.from({length:lanes+1},(_,slot) => slot)
+    .sort((a,b) => Math.abs(a-lanes/2)-Math.abs(b-lanes/2));
+  for (const slot of available) {
+    if (slots.length >= count) break;
+    if (!slots.includes(slot)) slots.push(slot);
+  }
+  return slots.sort((a,b) => a-b);
+}
+
+function validateItem(item,units) {
   if (!['station', 'track'].includes(item.kind)
-    || !Number.isInteger(item.lanes) || item.lanes < 1 || item.lanes > 6
+    || !Number.isInteger(item.lanes) || item.lanes < 1 || item.lanes > maximumTrackLanes
     || !['standard', 'narrow'].includes(item.track)
     || !['none', 'overhead', 'third rail'].includes(item.power)
     || !['surface', 'elevated', 'tunnel'].includes(item.elevation)
@@ -54,41 +78,89 @@ function validateItem(item) {
     || pathLength(item.points) < 1) {
     throw new Error('Enter valid construction settings and geometry.');
   }
-  if (item.kind === 'station' && (!item.name?.trim() || !Number.isFinite(item.length)
-    || item.length < 30 || item.length > 1200 || !Number.isInteger(item.platforms)
-    || item.platforms < 1 || item.platforms > item.lanes * 2)) {
-    throw new Error('Enter a station name, a length from 30 to 1,200 m, and a valid platform count.');
+  if (item.kind === 'station' && (!item.name?.trim() || !validStationLength(item.length)
+    || !Number.isInteger(item.platforms)
+    || item.platforms < 1 || item.platforms > item.lanes + 1
+    || (item.platformWidth != null && !Object.hasOwn(stationPlatformWidths,item.platformWidth))
+    || (item.platformSlots != null && (!Array.isArray(item.platformSlots)
+      || item.platformSlots.length !== item.platforms
+      || new Set(item.platformSlots).size !== item.platforms
+      || item.platformSlots.some(slot => !Number.isInteger(slot) || slot < 0 || slot > item.lanes))))) {
+    throw new Error(`Enter a station name, a length from ${stationLengthRange(units)}, and a valid platform count.`);
   }
 }
 
-export function buildProject(world, projectId) {
+export function buildProject(world, projectId, {charge = true} = {}) {
   const project = world.projects.find(item => item.id === projectId);
   if (!project?.items.length) throw new Error('Add construction to this project first.');
-  project.items.forEach(validateItem);
+  project.items.forEach(item => validateItem(item,world.units));
   const existing = [...world.tracks, ...world.stations];
   const ids = [...existing, ...project.items].map(item => item.id);
   if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
     throw new Error('Construction item IDs must be unique.');
   }
-  const cost = projectCost(project).reduce((total, row) => total + row.cost, 0);
-  if (cost > world.budget) throw new Error('Insufficient funds to build this project.');
+  const cost = charge ? projectCost(project).reduce((total, row) => total + row.cost, 0) : 0;
+  if (charge && cost > world.budget) throw new Error('Insufficient funds to build this project.');
   const stations = project.items.filter(item => item.kind === 'station');
   const tracks = project.items.filter(item => item.kind === 'track');
-  world.stations.push(...stations);
-  world.tracks.push(...tracks);
-  world.budget -= cost;
+  const allTracks = [...world.tracks,...tracks];
+  validateTrackApproaches(allTracks,[...world.stations,...stations],stations);
+  world.tracks = tracksWithStationApproaches(allTracks,stations);
+  world.stations.push(...stations.map(station => {
+    if (!station.trackApproaches) return station;
+    const {trackApproaches,...builtStation} = station;
+    return builtStation;
+  }));
+  if (charge) world.budget -= cost;
   world.projects = world.projects.filter(item => item.id !== projectId);
   return cost;
 }
 
-export function buyTrain(world, modelId, cars) {
+function validateTrackApproaches(tracks,stations,newStations) {
+  const approaches = newStations.flatMap(station => (station.trackApproaches ?? [])
+    .map(approach => ({approach,stationId:station.id})));
+  if (!approaches.length) return;
+  const tracksById = new Map(tracks.map(track => [track.id,track]));
+  const owners = new Map();
+  for (const item of [...tracks,...stations]) {
+    for (const path of parallelTrackPaths(item)) {
+      for (const point of [path[0],path.at(-1)]) {
+        const key = endpoint(point);
+        if (!owners.has(key)) owners.set(key,new Set());
+        owners.get(key).add(item.id);
+      }
+    }
+  }
+  const changed = new Set();
+  for (const {approach,stationId} of approaches) {
+    const track = tracksById.get(approach.itemId);
+    if (!track) throw new Error('A station approach connects to track that is no longer in this project or built.');
+    const paths = parallelTrackPaths(track);
+    for (const {lane,point} of approach.points) {
+      const path = paths[lane];
+      if (!path || !Number.isFinite(point?.lat) || !Number.isFinite(point?.lon)
+        || Math.abs(point.lat) > 90 || Math.abs(point.lon) > 180) {
+        throw new Error('Invalid station approach geometry.');
+      }
+      const key = `${track.id}/${approach.atStart}/${lane}`;
+      if (changed.has(key)) throw new Error('More than one station layout changes the same track end.');
+      changed.add(key);
+      const original = endpoint(approach.atStart ? path[0] : path.at(-1));
+      if (endpoint(point) !== original && [...owners.get(original)].some(id => id !== track.id && id !== stationId)) {
+        throw new Error('A station approach cannot move a track end that already has another connection.');
+      }
+    }
+  }
+}
+
+export function buyTrain(world, modelId, cars, {charge = true} = {}) {
   const model = catalog.find(item => item.id === modelId);
   if (!model?.cars.includes(cars)) throw new Error('Choose an available trainset length.');
   const cost = model.price * cars;
-  if (cost > world.budget) throw new Error('Insufficient funds for this trainset.');
+  if (charge && cost > world.budget) throw new Error('Insufficient funds for this trainset.');
   const unit = { id: crypto.randomUUID(), modelId, cars };
   world.fleet.push(unit);
-  world.budget -= cost;
+  if (charge) world.budget -= cost;
   return unit;
 }
 
@@ -124,11 +196,11 @@ function findPath(items,origin,destination,pathsFor) {
       const start = endpoint(first);
       const end = endpoint(last);
       if (item.kind === 'station') {
-        const middle = stationCenter({points});
-        addEdge(start, item.id, [first, middle], item);
-        addEdge(item.id, start, [middle, first], item);
-        addEdge(item.id, end, [middle, last], item);
-        addEdge(end, item.id, [last, middle], item);
+        const {before,after} = stationPathHalves(points);
+        addEdge(start, item.id, before, item);
+        addEdge(item.id, start, before.toReversed(), item);
+        addEdge(item.id, end, after, item);
+        addEdge(end, item.id, after.toReversed(), item);
       } else {
         addEdge(start, end, points, item);
         addEdge(end, start, points.toReversed(), item);
@@ -167,9 +239,29 @@ function findPath(items,origin,destination,pathsFor) {
   return null;
 }
 
+const stationPaths = new WeakMap();
+function stationPathHalves(points) {
+  let halves = stationPaths.get(points);
+  if (halves) return halves;
+  let remaining = pathLength(points) / 2;
+  for (let index = 1; index < points.length; index++) {
+    const a = points[index - 1];
+    const b = points[index];
+    const length = distance(a,b);
+    if (length && remaining <= length) {
+      const fraction = remaining / length;
+      const middle = {lat:a.lat+(b.lat-a.lat)*fraction,lon:a.lon+(b.lon-a.lon)*fraction};
+      halves = {before:[...points.slice(0,index),middle],after:[middle,...points.slice(index)]};
+      stationPaths.set(points,halves);
+      return halves;
+    }
+    remaining -= length;
+  }
+  return {before:points,after:[points.at(-1)]};
+}
+
 export function stationCenter(station) {
-  const [a, b] = station.points;
-  return { lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2 };
+  return stationPathHalves(station.points).after[0];
 }
 
 export function routePlan(world, route, service) {
