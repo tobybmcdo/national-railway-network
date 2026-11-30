@@ -4,6 +4,35 @@ export { distance };
 
 export const maximumTrackLanes = 24;
 
+export const trackTypes = {
+  standard: {name: 'Standard', maxLanes: 4},
+  'high-speed': {name: 'High Speed', maxLanes: 4},
+  maglev: {name: 'Maglev', maxLanes: 2},
+  'street-running': {name: 'Street-running', maxLanes: 2},
+};
+
+export const powerTypes = {
+  none: 'None',
+  'high-voltage': 'HV Pantograph',
+  'low-voltage': 'LV Pantograph',
+  'third rail': 'Third Rail',
+};
+
+export const stationLayouts = {
+  xo: 'Left platform', ox: 'Right platform',
+  oxo: 'Center platform', xoox: 'Side platforms',
+  ooxo: 'One platform between tracks 2 and 3', oxoo: 'One platform between tracks 1 and 2',
+  oxoxo: 'Two center platforms',
+  ooxoo: 'One center platform', oxooxo: 'Two inner platforms', xoooox: 'Two side platforms',
+  oxoxoxo: 'Three inner platforms', xooxoox: 'Center and side platforms',
+};
+
+const mph = value => value * 1.609344;
+const conventional = ['standard'];
+const intercity = ['standard','high-speed'];
+const trainset = (id,name,speed,types,power,carLength,minCars,price) =>
+  ({id,name,speed:mph(speed),track:'standard',types,power,carLength,minCars,price});
+
 export const cities = [
   ['Washington, D.C.', -77.0369, 38.9072],
   ['New York', -74.006, 40.7128],
@@ -15,12 +44,66 @@ export const cities = [
   ['Dallas', -96.797, 32.7767],
 ].map(([name, lon, lat]) => ({ name, lon, lat }));
 
+export const maximumCatalogCars = 16;
+
 export const catalog = [
-  { id: 'diesel', name: 'Regional diesel', track: 'standard', power: null, carLength: 25, cars: [2, 4, 6], speed: 150, price: 1800000 },
-  { id: 'electric', name: 'Intercity electric', track: 'standard', power: 'overhead', carLength: 26, cars: [4, 6, 8], speed: 220, price: 2500000 },
-  { id: 'metro', name: 'Metro electric', track: 'standard', power: 'third rail', carLength: 19, cars: [4, 6, 8], speed: 90, price: 1200000 },
-  { id: 'narrow', name: 'Narrow-gauge diesel', track: 'narrow', power: null, carLength: 17, cars: [2, 4], speed: 95, price: 900000 },
+  { id: 'diesel', name: 'Regional diesel', track: 'standard', power: null, carLength: 25, minCars: 2, speed: 150, price: 1800000 },
+  { id: 'electric', name: 'Intercity electric', track: 'standard', types: intercity, power: 'overhead', carLength: 26, minCars: 4, speed: 220, price: 2500000 },
+  { id: 'metro', name: 'Metro electric', track: 'standard', power: 'third rail', carLength: 19, minCars: 4, speed: 90, price: 1200000 },
+  { id: 'narrow', name: 'Narrow-gauge diesel', track: 'narrow', power: null, carLength: 17, minCars: 2, speed: 95, price: 900000 },
+  trainset('maglev','Maglev',350,['maglev'],null,26,4,4800000),
+  trainset('high-speed','High-Speed',250,['high-speed'],'high-voltage',26,4,3600000),
+  trainset('regional-third-rail','Intercity Regional · Third Rail',175,intercity,'third rail',25,2,2200000),
+  trainset('regional-pantograph','Intercity Regional · Pantograph',175,intercity,'high-voltage',25,2,2200000),
+  trainset('regional-diesel','Intercity Regional · Diesel',175,intercity,null,25,2,2000000),
+  trainset('heavy-metro','Heavy Metro',70,conventional,'third rail',20,4,1300000),
+  trainset('light-metro','Light Metro',60,conventional,'low-voltage',17,2,1100000),
+  trainset('streetcar','Streetcar',30,['street-running','standard'],'low-voltage',16,1,850000),
+  trainset('light-rail','Light Rail',60,['standard','street-running'],'low-voltage',20,1,1050000),
 ];
+
+export const customEngines = {
+  'diesel-commuter': {name:'Diesel Commuter',speed:mph(85),types:conventional,length:21,price:3000000},
+  'hybrid-commuter': {name:'Hybrid Commuter',speed:mph(125),dieselSpeed:mph(85),power:'high-voltage',types:conventional,length:21,price:4400000},
+  'electric-commuter': {name:'Electric Commuter',speed:mph(125),power:'high-voltage',types:conventional,length:20,price:3800000},
+  'hybrid-intercity': {name:'Hybrid Intercity',speed:mph(175),dieselSpeed:mph(125),power:'high-voltage',types:intercity,length:23,price:6200000},
+  'electric-intercity': {name:'Electric Intercity',speed:mph(175),power:'high-voltage',types:intercity,length:22,price:5500000},
+};
+
+export const customCars = {
+  single: {name:'Single Decker',length:25,price:900000},
+  double: {name:'Double Decker',length:26,price:1250000},
+  sleeper: {name:'Sleeper',length:26,price:1450000},
+  observation: {name:'Double-decker Observation',length:26,price:1550000},
+  cafe: {name:'Cafe',length:25,price:1100000},
+};
+export const seatingClasses = {coach:'Coach',business:'Business',first:'First Class'};
+export const maximumCustomCars = 16;
+
+export function customTrainDetails(engineId, consist) {
+  if (!Object.hasOwn(customEngines,engineId) || !Array.isArray(consist)
+    || !consist.length || consist.length > maximumCustomCars) {
+    throw new Error('Choose an engine and 1 to 16 cars.');
+  }
+  const engine = customEngines[engineId];
+  let {length,price} = engine;
+  for (const car of consist) {
+    if (!car || !Object.hasOwn(customCars,car.type)
+      || (car.type === 'cafe' ? car.seating != null : !Object.hasOwn(seatingClasses,car.seating))) {
+      throw new Error('Choose a valid car type and seating class.');
+    }
+    const spec = customCars[car.type];
+    length += spec.length;
+    price += spec.price + ({business:150000,first:300000}[car.seating] ?? 0);
+  }
+  return {...engine,name:`Custom ${engine.name}`,track:'standard',length,price};
+}
+
+export function trainModel(unit) {
+  if (unit?.modelId === 'custom') return customTrainDetails(unit.engine,unit.consist);
+  const model = catalog.find(item => item.id === unit?.modelId);
+  return model && {...model,length:unit.cars * model.carLength};
+}
 
 export function newWorld(city, name = city.name) {
   return {
@@ -67,10 +150,13 @@ export function stationPlatformSlots(lanes,count,selected = []) {
 }
 
 function validateItem(item,units) {
+  const trackType = item.trackType;
+  const maxLanes = trackType == null ? maximumTrackLanes
+    : Object.hasOwn(trackTypes,trackType) ? trackTypes[trackType].maxLanes : 0;
   if (!['station', 'track'].includes(item.kind)
-    || !Number.isInteger(item.lanes) || item.lanes < 1 || item.lanes > maximumTrackLanes
+    || !Number.isInteger(item.lanes) || item.lanes < 1 || item.lanes > maxLanes
     || !['standard', 'narrow'].includes(item.track)
-    || !['none', 'overhead', 'third rail'].includes(item.power)
+    || (item.power !== 'overhead' && !Object.hasOwn(powerTypes,item.power))
     || !['surface', 'elevated', 'tunnel'].includes(item.elevation)
     || !Array.isArray(item.points) || item.points.length < 2
     || item.points.some(point => !Number.isFinite(point.lat) || !Number.isFinite(point.lon)
@@ -155,17 +241,33 @@ function validateTrackApproaches(tracks,stations,newStations) {
 
 export function buyTrain(world, modelId, cars, {charge = true} = {}) {
   const model = catalog.find(item => item.id === modelId);
-  if (!model?.cars.includes(cars)) throw new Error('Choose an available trainset length.');
+  if (!model || !Number.isInteger(cars) || cars < model.minCars || cars > maximumCatalogCars) {
+    throw new Error('Choose an available trainset length.');
+  }
   const cost = model.price * cars;
+  return addTrain(world,{modelId,cars},cost,charge);
+}
+
+export function buyCustomTrain(world, engine, consist, {charge = true} = {}) {
+  const {price} = customTrainDetails(engine,consist);
+  return addTrain(world,{modelId:'custom',engine,cars:consist.length,consist:consist.map(car => ({...car}))},price,charge);
+}
+
+function addTrain(world, details, cost, charge) {
   if (charge && cost > world.budget) throw new Error('Insufficient funds for this trainset.');
-  const unit = { id: crypto.randomUUID(), modelId, cars };
+  const unit = { id: crypto.randomUUID(), ...details };
   world.fleet.push(unit);
   if (charge) world.budget -= cost;
   return unit;
 }
 
+export function normalizedPower(power) {
+  return power === 'overhead' ? 'high-voltage' : power;
+}
+
 function compatible(item, model) {
-  return item.track === model.track && (!model.power || item.power === model.power);
+  return item.track === model.track && (model.types ?? conventional).includes(item.trackType ?? 'standard')
+    && (!model.power || model.dieselSpeed || normalizedPower(item.power) === normalizedPower(model.power));
 }
 
 export function endpoint(point) {
@@ -173,7 +275,7 @@ export function endpoint(point) {
 }
 
 export function findRailPath(world, origin, destination, unit) {
-  const model = catalog.find(item => item.id === unit.modelId);
+  const model = trainModel(unit);
   if (!model) throw new Error('Unknown train model.');
   const items = [...world.tracks, ...world.stations].filter(item => compatible(item,model));
   // Older saves can contain centerline-only connections.
@@ -264,9 +366,9 @@ export function stationCenter(station) {
   return stationPathHalves(station.points).after[0];
 }
 
-export function routePlan(world, route, service) {
+export function routePlan(world, route, service, periodId) {
   const unit = world.fleet.find(item => item.id === service.unitId);
-  const model = catalog.find(item => item.id === unit?.modelId);
+  const model = trainModel(unit);
   if (!model) throw new Error('Choose an owned trainset.');
   if (!Number.isInteger(service.interval) || service.interval < 1 || service.interval > 360) {
     throw new Error('Enter a service interval from 1 to 360 minutes.');
@@ -277,7 +379,7 @@ export function routePlan(world, route, service) {
   }
   const stations = stops.map(id => world.stations.find(item => item.id === id));
   if (stations.some(station => !station || !compatible(station, model)
-    || station.length < unit.cars * model.carLength)) {
+    || station.length < model.length)) {
     throw new Error('Each stop needs compatible track and a platform long enough for the trainset.');
   }
   if (!route.loop) {
@@ -287,11 +389,20 @@ export function routePlan(world, route, service) {
       }
     }
   }
+  const infrastructure = new Map([...world.tracks,...world.stations].map(item => [item.id,item]));
+  const streetSpeed = mph(({morning:15,day:25,evening:15})[periodId] ?? 30);
   const sequence = route.loop ? [...stops, stops[0]] : stops;
   const legs = sequence.slice(1).map((stop, index) => {
     const plan = findRailPath(world, sequence[index], stop, unit);
     if (!plan) throw new Error(`No compatible track connects ${stations[index].name} to ${stations[(index + 1) % stations.length].name}.`);
-    return plan;
+    const segments = plan.segments.map(segment => {
+      const item = infrastructure.get(segment.itemId);
+      let speed = model.dieselSpeed && normalizedPower(item.power) !== normalizedPower(model.power)
+        ? model.dieselSpeed : model.speed;
+      if (item.trackType === 'street-running') speed = Math.min(speed,streetSpeed);
+      return {...segment,minutes:segment.length * 0.06 / speed};
+    });
+    return {...plan,segments,travelMinutes:segments.reduce((sum,segment) => sum + segment.minutes,0)};
   });
-  return { legs, unit, model, minutes: legs.reduce((sum, leg) => sum + leg.length / model.speed * 0.06 + 1, 0) };
+  return { legs, unit, model, minutes: legs.reduce((sum, leg) => sum + leg.travelMinutes + 1, 0) };
 }

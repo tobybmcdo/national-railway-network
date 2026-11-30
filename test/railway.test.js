@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cities, newWorld, buildProject, buyTrain, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
+import { cities, newWorld, buildProject, buyCustomTrain, buyTrain, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
 import { compileServices, getActiveTrains, validateRoute } from '../src/simulation.js';
 import { createSaveStore } from '../src/saves.js';
 
@@ -216,6 +216,57 @@ test('construction commits both stations and the connector as a single project',
   assert.equal(world.stations.length, 2);
   assert.equal(world.tracks.length, 1);
   assert.equal(world.projects.length, 0);
+});
+
+test('guideway lane limits and train compatibility are enforced', () => {
+  const {world,a,b} = fixture();
+  const items = world.projects[0].items;
+  for (const item of items) item.trackType = 'maglev';
+  items[2].lanes = 3;
+  assert.throws(() => buildProject(world,'starter'),/construction settings/);
+  items[2].lanes = 1;
+  buildProject(world,'starter');
+  const maglev = buyTrain(world,'maglev',4,{charge:false});
+  const diesel = buyTrain(world,'regional-diesel',2,{charge:false});
+  assert.ok(findRailPath(world,a.id,b.id,maglev));
+  assert.equal(findRailPath(world,a.id,b.id,diesel),null);
+});
+
+test('a saved custom consist uses different speeds on electrified and non-electrified segments', () => {
+  const {world,a,b} = fixture();
+  a.power = 'high-voltage';
+  b.power = 'overhead';
+  buildProject(world,'starter');
+  const cars = [{type:'double',seating:'business'},{type:'cafe'}];
+  const unit = buyCustomTrain(world,'hybrid-commuter',cars);
+  cars[0].type = 'single';
+  const route = {stops:[a.id,b.id]};
+  const service = {unitId:unit.id,interval:15};
+  const saved = JSON.parse(JSON.stringify(world));
+  const {model,legs:[leg]} = routePlan(saved,route,service);
+  assert.equal(model.length,72);
+  assert.deepEqual(leg.segments.map(segment =>
+    Math.round(segment.length * 0.06 / segment.minutes / 1.609344)),[125,85,125]);
+  saved.stations[0].length = 71;
+  assert.throws(() => routePlan(saved,route,service),/platform long enough/);
+});
+
+test('street-running traffic changes travel time and train position by operating period', () => {
+  const {world,a,b} = fixture();
+  for (const item of world.projects[0].items) {
+    item.trackType = 'street-running';
+    item.power = 'low-voltage';
+  }
+  buildProject(world,'starter');
+  const unit = buyTrain(world,'streetcar',1,{charge:false});
+  const service = {unitId:unit.id,interval:15};
+  world.routes.push({id:'streetcar',name:'Streetcar',color:'#008888',stops:[a.id,b.id],
+    services:{night:service,morning:service}});
+  const [night,morning] = compileServices(world);
+  assert.ok(Math.abs(morning.plan.legs[0].travelMinutes / night.plan.legs[0].travelMinutes - 2) < 1e-6);
+  const [earlyTrain] = getActiveTrains([night],1);
+  const [peakTrain] = getActiveTrains([morning],361);
+  assert.ok(earlyTrain.point.lon > peakTrain.point.lon);
 });
 
 test('an unaffordable project keeps the draft and places no infrastructure', () => {

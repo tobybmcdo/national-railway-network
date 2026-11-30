@@ -14,14 +14,14 @@ export function validateRoute(world, route) {
   }
   const enabled = servicePeriods.filter(period => route.services[period.id]?.unitId);
   if (!enabled.length) throw new Error('Configure at least one operating period.');
-  for (const period of enabled) routePlan(world, route, route.services[period.id]);
+  for (const period of enabled) routePlan(world, route, route.services[period.id],period.id);
   return route;
 }
 
 export function compileServices(world) {
   return world.routes.flatMap(route => servicePeriods.flatMap(period => {
     const service = route.services[period.id];
-    return service?.unitId ? [{ route, period, service, plan: routePlan(world, route, service) }] : [];
+    return service?.unitId ? [{ route, period, service, plan: routePlan(world, route, service,period.id) }] : [];
   }));
 }
 
@@ -43,14 +43,14 @@ export function getActiveTrains(services, clock) {
         let elapsed = reverse ? age - plan.minutes : age;
         const legs = reverse ? plan.legs.toReversed() : plan.legs;
         for (const leg of legs) {
-          const travel = leg.length * 0.06 / plan.model.speed;
+          const travel = leg.travelMinutes;
           if (elapsed < travel + 1) {
-            const fraction = Math.min(1, elapsed / travel);
+            const minutes = Math.min(travel,elapsed);
             active.push({
               id: `${route.id}-${departure}`,
               color: route.color,
               routeId: route.id,
-              point: pointOnLeg(leg, reverse ? 1 - fraction : fraction),
+              point: pointOnLeg(leg, reverse ? travel - minutes : minutes),
             });
             break;
           }
@@ -62,10 +62,10 @@ export function getActiveTrains(services, clock) {
   return active;
 }
 
-function pointOnLeg(leg, fraction) {
-  let remaining = leg.length * fraction;
+function pointOnLeg(leg, minutes) {
   for (const segment of leg.segments) {
-    if (remaining <= segment.length) {
+    if (minutes <= segment.minutes) {
+      let remaining = segment.minutes ? segment.length * minutes / segment.minutes : 0;
       for (let index = 1; index < segment.points.length; index++) {
         const a = segment.points[index - 1];
         const b = segment.points[index];
@@ -78,7 +78,7 @@ function pointOnLeg(leg, fraction) {
       }
       return segment.points.at(-1);
     }
-    remaining -= segment.length;
+    minutes -= segment.minutes;
   }
   return leg.segments.at(-1).points.at(-1);
 }

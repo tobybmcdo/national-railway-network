@@ -1,4 +1,8 @@
-import { buildProject, buyTrain, catalog, cities, maximumTrackLanes, newWorld, pathLength, stationCenter, stationLengthRange, stationPlatformSlots, validStationLength } from './railway.js';
+import {
+  buildProject, buyCustomTrain, buyTrain, catalog, cities, customCars, customEngines, customTrainDetails,
+  maximumCatalogCars, maximumCustomCars, maximumTrackLanes, newWorld, normalizedPower, pathLength, powerTypes, seatingClasses,
+  stationCenter, stationLayouts, stationLengthRange, stationPlatformSlots, trackTypes, trainModel, validStationLength,
+} from './railway.js';
 import { formatLength, formatSpeed } from './units.js';
 import { stationAreaName } from './station-names.js';
 import { allStations, nearbyStationGroup, stationGroups } from './station-groups.js';
@@ -64,8 +68,8 @@ function action(label, fn, options = {}) {
   const button = element('button',{type:'button',class:options.primary ? 'primary' : '',title:options.title,'aria-label':options.label},label);
   if (options.active != null) button.setAttribute('aria-pressed',options.active);
   button.disabled = !!options.disabled;
-  button.addEventListener('click',async () => {
-    try { await fn(); } catch (error) { tell(error.message); }
+  button.addEventListener('click',async event => {
+    try { await fn(event); } catch (error) { tell(error.message); }
   });
   return button;
 }
@@ -85,11 +89,11 @@ function select(values, value) {
   if (value != null) node.value = value;
   return node;
 }
-function field(label,control) {
+function field(label,control,{shiftStep = 1} = {}) {
   const caption = element('label',{class:'field'},element('span',{},label),control);
   const numeric = control.type === 'number';
   if (!numeric && control.tagName !== 'SELECT') return caption;
-  function nextValue(direction) {
+  function nextValue(direction,steps = 1) {
     if (control.disabled) return null;
     if (numeric) {
       const min = Number(control.min);
@@ -98,9 +102,12 @@ function field(label,control) {
       const value = control.valueAsNumber;
       if (!Number.isFinite(value)) return direction > 0 && max >= min ? min : null;
       const position = (value-min)/step;
-      const target = min+(direction > 0 ? Math.floor(position)+1 : Math.ceil(position)-1)*step;
-      if (target < min) return direction < 0 && !control.required ? '' : direction > 0 ? min : null;
-      if (target > max) return direction < 0 && max >= min ? max : null;
+      const target = min+(direction > 0 ? Math.floor(position)+steps : Math.ceil(position)-steps)*step;
+      if (target < min) {
+        if (direction < 0 && !control.required) return '';
+        return direction > 0 || (steps > 1 && value > min) ? min : null;
+      }
+      if (target > max) return max >= min && (direction < 0 || (steps > 1 && value < max)) ? max : null;
       return target;
     }
     const count = control.options.length;
@@ -118,8 +125,8 @@ function field(label,control) {
     const name = numeric ? (direction < 0 ? `Decrease ${label}` : `Increase ${label}`)
       : `${direction < 0 ? 'Previous' : 'Next'} ${label} option`;
     const symbol = numeric ? (direction < 0 ? '−' : '+') : '';
-    const button = action(symbol,() => {
-      const value = nextValue(direction);
+    const button = action(symbol,event => {
+      const value = nextValue(direction,event.shiftKey ? shiftStep : 1);
       if (value === null) return;
       if (numeric) control.value = value;
       else control.selectedIndex = value;
@@ -291,7 +298,7 @@ function startWorld(id, value, view) {
     action('+',() => zoomAt(1.6),{label:'Zoom in'}),
     action('−',() => zoomAt(.625),{label:'Zoom out'}),
     action('City',() => { camera = {center:world.city,zoom:.024}; repaint(); }),
-    action('U.S.',showUS)
+    action('U.S.',() => showUS())
   ),hint,trackReadout);
   clock = element('span',{id:'clock'});
   const speedButtons = speeds.map(rate => action(rate ? `${rate}×` : 'Pause',() => {
@@ -479,10 +486,16 @@ function snapped(point) {
   const items = [...world.stations,...tracks,...drafts.filter(item => item.kind === 'station')];
   const candidates = placement.kind === 'crossover'
     ? items.filter(item => item.lanes >= 2 && (!placement.start ||
-      (item.id !== placement.start.item.id && ['track','power','elevation'].every(key => item[key] === placement.start.item[key]))))
-    : items.filter(item => item.track === placement.track);
+      (item.id !== placement.start.item.id && sameTrackType(item,placement.start.item)
+        && item.elevation === placement.start.item.elevation
+        && normalizedPower(item.power) === normalizedPower(placement.start.item.power))))
+    : items.filter(item => item.track === placement.track
+      && ((item.trackType === 'maglev') === (placement.trackType === 'maglev')));
   const radius = Math.min(100,12/camera.zoom*Math.cos(point.lat*Math.PI/180));
   return closestEndpoint(point,candidates,radius,placement.lanes) ?? {point};
+}
+function sameTrackType(a,b) {
+  return a.track === b.track && (a.trackType ?? 'standard') === (b.trackType ?? 'standard');
 }
 function startPlacement(data) {
   placement = data;
@@ -541,8 +554,8 @@ function place(point) {
       return;
     }
     if (samePoint(start.point,end.point)) throw new Error('Choose two different endpoints.');
-    const {track,power,elevation} = start.item;
-    finishPlacement({kind:'track',track,power,elevation,...crossoverGeometry(start,end)});
+    const {track,trackType,power,elevation} = start.item;
+    finishPlacement({kind:'track',track,trackType,power,elevation,...crossoverGeometry(start,end)});
     return;
   }
   if (!start) {
@@ -1043,18 +1056,22 @@ function buildView(state, render) {
     return [field('Project',project),options];
   }
   const isStation = mode === 'Station';
-  const maxLanes = isStation ? 4 : state.advanced ? maximumTrackLanes : 6;
+  const trackType = select(Object.entries(trackTypes).map(([id,type]) => [id,type.name]),state.trackType);
+  const maxLanes = !isStation && state.advanced && trackType.value === 'standard'
+    ? maximumTrackLanes : trackTypes[trackType.value].maxLanes;
   const lanes = integer(Math.min(state.lanes ?? 1,maxLanes),1,maxLanes);
-  const track = select([['standard','Standard'],['narrow','Narrow']],state.advanced ? state.track : 'standard');
-  const power = select([['none','None'],['overhead','Overhead'],['third rail','Third rail']],state.power);
+  const track = select([['standard','Standard'],['narrow','Narrow']],state.advanced && trackType.value === 'standard' ? state.track : 'standard');
+  const power = select(Object.entries(powerTypes),state.power);
   const elevation = select([['surface','At grade'],['elevated','Elevated'],['tunnel','Tunnel']],state.elevation);
   const name = input('text',state.name ?? '',{maxlength:60,placeholder:'Optional'});
   const platforms = integer(state.platforms ?? 1,1,maxLanes+1);
   const platformWidth = select([['normal','Normal'],['narrow','Narrow'],['wide','Wide']],state.platformWidth ?? 'normal');
   const platformLayout = element('div',{class:'platform-layout',role:'group','aria-label':'Platform layout'});
+  const layoutPreset = select([['','Custom']]);
   const stationName = () => state.advanced ? name.value.trim() : '';
   const placementSettings = () => ({
     kind:mode.toLowerCase(),lanes:Number(lanes.value),track:track.value,power:power.value,elevation:elevation.value,
+    trackType:Number(lanes.value) <= trackTypes[trackType.value].maxLanes ? trackType.value : undefined,
     ...(mode === 'Station' ? {name:stationName(),platforms:Number(platforms.value),
       platformSlots:state.platformSlots,platformWidth:platformWidth.value} : {}),
   });
@@ -1066,6 +1083,12 @@ function buildView(state, render) {
     if (Number(platforms.value)>limit) platforms.value = limit;
     state.platforms = platforms.value;
     state.platformSlots = stationPlatformSlots(trackCount,Number(platforms.value),state.platformSlots);
+    const pattern = Array.from({length:limit},(_,slot) =>
+      (state.platformSlots.includes(slot) ? 'x' : '') + (slot < trackCount ? 'o' : '')).join('');
+    const presets = Object.entries(stationLayouts).filter(([key]) => key.replaceAll('x','').length === trackCount);
+    layoutPreset.replaceChildren(element('option',{value:'',disabled:''},'Custom'),
+      ...presets.map(([key,label]) => element('option',{value:key},label)));
+    layoutPreset.value = Object.hasOwn(stationLayouts,pattern) ? pattern : '';
     platformLayout.style.gridTemplateColumns = `repeat(${trackCount},minmax(.85rem,1fr) .23rem) minmax(.85rem,1fr)`;
     const diagram = [];
     for (let slot = 0; slot < limit; slot++) {
@@ -1083,6 +1106,21 @@ function buildView(state, render) {
     }
     platformLayout.replaceChildren(...diagram);
   }
+  layoutPreset.addEventListener('change',() => {
+    if (!layoutPreset.value) return;
+    let slot = 0;
+    state.platformSlots = [];
+    for (const symbol of layoutPreset.value) {
+      if (symbol === 'o') slot++;
+      else state.platformSlots.push(slot);
+    }
+    platforms.value = state.platformSlots.length;
+    platforms.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  trackType.addEventListener('change',() => {
+    state.trackType = trackType.value;
+    render();
+  });
   updatePlatforms();
   for (const [key,control] of Object.entries({lanes,track,power,elevation,name,platforms,platformWidth})) {
     control.addEventListener('input',() => {
@@ -1090,7 +1128,7 @@ function buildView(state, render) {
       state[key] = control.value;
       if (key === 'lanes' || key === 'platforms') updatePlatforms();
       const settings = placementSettings();
-      const sameTrack = placement.track === settings.track;
+      const sameTrack = sameTrackType(placement,settings);
       const sameLanes = placement.lanes === settings.lanes;
       const hadEnd = !!placement.end;
       const start = sameTrack ? placement.start : undefined;
@@ -1107,8 +1145,9 @@ function buildView(state, render) {
       if (!sameTrack || (!sameLanes && (start?.item || hadEnd))) render();
     });
   }
-  if (placement?.kind !== kind || placement.lanes !== Number(lanes.value) || placement.track !== track.value) {
-    startPlacement(placementSettings());
+  const settings = placementSettings();
+  if (placement?.kind !== kind || placement.lanes !== settings.lanes || !sameTrackType(placement,settings)) {
+    startPlacement(settings);
   }
   if (mode === 'Station' && placement.name !== stationName()) {
     placement.name = stationName();
@@ -1121,9 +1160,11 @@ function buildView(state, render) {
   const end = placement?.end;
   return [field('Project',project),options,div('fields',
     isStation ? div('stack',trackCount,field('Platforms',platforms),
+      field('Platform preset',layoutPreset),
       div('platform-config',small('Platform layout · left to right from start to end'),platformLayout),
       state.advanced ? field('Platform width',platformWidth) : null) : trackCount,
-    state.advanced ? field('Track Gauge',track) : null,field('Electrification',power),field('Elevation',elevation),
+    field('Track type',trackType),state.advanced && trackType.value === 'standard' ? field('Track Gauge',track) : null,
+    field('Electrification',power),field('Elevation',elevation),
     isStation && state.advanced ? field('Station name',name) : null),
     endConnectionControls(end),
     end ? action(`Place ${mode.toLowerCase()}`,() => finishSection(end),{primary:true}) : null];
@@ -1190,32 +1231,68 @@ function projectView(state, render) {
 }
 function trainView(state, render) {
   const tab = state.tab ?? 'Catalog';
-  const nav = tabs(['Catalog','Fleet'],tab,value => { state.tab = value; render(); });
+  const nav = tabs(['Catalog','Custom','Fleet'],tab,value => { state.tab = value; render(); });
+  function added() {
+    refresh('Routes');
+    repaint();
+    tell('Trainset added to your fleet.');
+  }
+  if (tab === 'Custom') {
+    const draft = state.consist ??= {engine:'diesel-commuter',cars:[{type:'single',seating:'coach'}]};
+    const engine = select(Object.entries(customEngines).map(([id,model]) => [id,model.name]),draft.engine);
+    engine.addEventListener('change',() => { draft.engine = engine.value; render(); });
+    const model = customTrainDetails(draft.engine,draft.cars);
+    const speed = model.dieselSpeed
+      ? `${formatSpeed(model.dieselSpeed,world.units)} diesel · ${formatSpeed(model.speed,world.units)} electric`
+      : formatSpeed(model.speed,world.units);
+    const cars = draft.cars.map((car,index) => {
+      const type = select(Object.entries(customCars).map(([id,spec]) => [id,spec.name]),car.type);
+      type.addEventListener('change',() => {
+        car.type = type.value;
+        car.seating = car.type === 'cafe' ? null : car.seating ?? 'coach';
+        render();
+      });
+      const seating = car.type === 'cafe' ? null : select(Object.entries(seatingClasses),car.seating);
+      seating?.addEventListener('change',() => { car.seating = seating.value; });
+      return div('entry',div('stack',field(`Car ${index+1}`,type),seating && field('Class',seating)),
+        action('Remove',() => { draft.cars.splice(index,1); render(); },
+          {label:`Remove car ${index+1}`,disabled:draft.cars.length === 1}));
+    });
+    return [nav,field('Engine',engine),small(`${speed} · ${formatLength(model.length,world.units)}`),...cars,
+      div('row',action('Add car',() => { draft.cars.push({type:'single',seating:'coach'}); render(); },
+        {disabled:draft.cars.length >= maximumCustomCars}),
+      action('Add to fleet',() => {
+        buyCustomTrain(world,draft.engine,draft.cars,{charge:false});
+        added();
+      },{primary:true}))];
+  }
   if (tab === 'Fleet') {
     const fleet = world.fleet.map((unit,index) => {
-      const model = catalog.find(item => item.id === unit.modelId);
+      const model = trainModel(unit);
       const routes = world.routes.filter(route => Object.values(route.services).some(service => service.unitId === unit.id));
       return div('entry',div('',element('strong',{},`${index+1}. ${model.name}`),
-        small(`${unit.cars} cars · ${formatLength(unit.cars*model.carLength,world.units)} · ${routes.map(route => route.name).join(', ') || 'No route assigned'}`)));
+        small(`${unit.cars} cars · ${formatLength(model.length,world.units)} · ${routes.map(route => route.name).join(', ') || 'No route assigned'}`),
+        unit.consist && small(unit.consist.map(car => [customCars[car.type].name,seatingClasses[car.seating]].filter(Boolean).join(' · ')).join(', '))));
     });
     return [nav,...(fleet.length ? fleet : [p('No trainsets in your fleet.')])];
   }
   return [nav,...catalog.map(model => {
-    const cars = integer(model.cars[0],model.cars[0],model.cars.at(-1),{step:model.cars[1]-model.cars[0]});
+    const cars = integer(model.minCars,model.minCars,maximumCatalogCars);
     const length = small('');
     const update = () => {
       length.textContent = cars.validity.valid ? formatLength(cars.valueAsNumber*model.carLength,world.units) : '';
     };
     cars.addEventListener('input',update);
     update();
-    return div('entry',div('',element('strong',{},model.name),
-      small(`${model.track} gauge · ${model.power ?? 'diesel'} · ${formatSpeed(model.speed,world.units)}`),length),
-      div('row',field('Cars',cars),action('Add',() => {
+    const infrastructure = model.types ? model.types.map(type => trackTypes[type].name).join(' / ') : `${model.track} gauge`;
+    const power = powerTypes[model.power] ?? model.power ?? (model.id === 'maglev' ? 'Powered guideway' : 'diesel');
+    return div('entry train-catalog-entry',element('strong',{},model.name),field('Cars',cars,{shiftStep:10}),
+      div('',small(`${infrastructure} · ${power} · ${formatSpeed(model.speed,world.units)}`),length),
+      action('Add',() => {
         if (!cars.reportValidity()) return;
         buyTrain(world,model.id,cars.valueAsNumber,{charge:false});
-        repaint();
-        tell('Trainset added to your fleet.');
-      })));
+        added();
+      }));
   })];
 }
 function stationView() {
@@ -1385,7 +1462,7 @@ function routeView(state, render) {
   periodSelect.addEventListener('change',() => { state.period = periodSelect.value; render(); });
   const service = draft.services[periodSelect.value] ??= {unitId:'',interval:15};
   const units = [['','No service'],...world.fleet.map((unit,index) => {
-    const model = catalog.find(item => item.id === unit.modelId);
+    const model = trainModel(unit);
     return [unit.id,`${index+1}. ${model.name}, ${unit.cars} cars`];
   })];
   const train = select(units,service.unitId);

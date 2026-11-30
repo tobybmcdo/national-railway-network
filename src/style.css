@@ -42,8 +42,9 @@ small,.secondary{color:var(--muted)}
 .tool-close::after{rotate:-45deg}
 .content{padding:.85rem;overflow:auto;flex:1}
 .stack{display:grid;gap:.65rem;align-content:start}
-.build-modes{--build-mode-height:2rem;justify-content:center}
-.build-modes > button{height:var(--build-mode-height);padding-block:0}
+.tool .tabs{--tab-height:1.5rem;gap:.3rem}
+.tool .tabs > button{min-height:var(--tab-height);padding:.2rem .5rem;font-size:.85rem;line-height:1.2}
+.build-modes{justify-content:center}
 .build-advanced{font-size:.65rem;gap:.2rem}
 .toggle-switch{cursor:pointer}
 .toggle-switch input[role=switch]{appearance:none;order:1;position:relative;width:1.5rem;height:.875rem;margin:0;padding:0;border:0;border-radius:1rem;background:#48687a;cursor:pointer}
@@ -55,8 +56,8 @@ small,.secondary{color:var(--muted)}
 .units-toggle > span{color:var(--muted)}
 .units-toggle:has(input:not(:checked)) > span:first-child,
 .units-toggle:has(input:checked) > span:last-child{color:var(--ink);font-weight:650}
-.build-mode-icon{display:grid;place-items:center;width:var(--build-mode-height);padding:0}
-.build-mode-icon svg{width:1.25rem;height:1.25rem;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.tool .tabs > .build-mode-icon{display:grid;place-items:center;width:var(--tab-height);padding:0}
+.build-mode-icon svg{width:1rem;height:1rem;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .platform-config{display:grid;gap:.3rem}
 .platform-layout{display:grid;align-items:center;gap:.25rem;min-width:0;overflow-x:auto}
 .platform-layout > span{height:1.65rem;background:var(--steel);border-radius:2px}
@@ -94,6 +95,8 @@ label.field{display:grid;gap:.2rem}
 .route-custom-colors{display:grid;gap:.3rem;margin-top:.55rem}
 .entry{padding:.55rem 0;border-bottom:1px solid #54746a;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem}
 .entry div:where(:not(.dropdown-field)){display:grid;gap:.15rem}
+.train-catalog-entry{display:grid;grid-template-columns:minmax(0,1fr) max-content}
+.train-catalog-entry > :last-child{justify-self:end}
 .launch{min-height:100%;display:grid;place-content:center;gap:1.5rem;padding:2rem;background:radial-gradient(ellipse at 15% 0%,#2a5148,transparent 70%),#182825}
 .launch h1{max-width:15ch;font-size:clamp(2rem,5vw,4.6rem);line-height:1;letter-spacing:-.055em}
 .launch .tool{position:static;resize:none;width:min(760px,90vw);height:auto;min-height:0;max-width:none;max-height:none}

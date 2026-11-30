@@ -440,14 +440,16 @@ app.whenReady().then(async () => {
     const events = [];
     for (const type of ['input','change']) select.addEventListener(type,() => events.push(type));
     select.options[1].disabled = true;
+    select.options[2].disabled = true;
     next.click();
-    const advanced = select.value === 'third rail' && !next.disabled && select.title === 'Third rail';
+    const advanced = select.value === 'third rail' && !next.disabled && select.title === 'Third Rail';
     next.click();
     const wrapsForward = select.value === 'none';
     previous.click();
     const wrapsBackward = select.value === 'third rail';
     next.click();
     select.options[1].disabled = false;
+    select.options[2].disabled = false;
     return {aligned,compact,prioritizesLabel,smallerFont,matchesClose,advanced,wrapsForward,wrapsBackward,events};
   })()`);
   assert.deepEqual(dropdownChecks,{
@@ -462,15 +464,17 @@ app.whenReady().then(async () => {
     if (!input || !minus.disabled || plus.textContent !== '+' || minus.textContent !== '−') return false;
     plus.click();
     const increased = input.value === '2';
-    input.value = '6';
+    input.value = '4';
     input.dispatchEvent(new Event('input',{bubbles:true}));
     const typed = plus.disabled && input.validity.valid;
     minus.click();
-    const decreased = input.value === '5';
+    const decreased = input.value === '3';
     input.value = '1';
     input.dispatchEvent(new Event('input',{bubbles:true}));
     return increased && typed && decreased && minus.disabled;
   })()`),'Numeric controls accept typing and step within their limits');
+  const counterDimensions = await run(`[...document.querySelector('[aria-label="Increase Parallel tracks"]')
+    .parentElement.querySelectorAll('input,button')].map(node => [node.offsetWidth,node.offsetHeight])`);
   assert.ok(await toolFits('Build'),'Build opens without scrolling');
   assert.ok(await toolFits('Projects'),'Projects opens without scrolling');
   assert.ok(await run(`[...document.querySelector('section[aria-label=Build] .content').childNodes]
@@ -517,7 +521,17 @@ app.whenReady().then(async () => {
   await click('×',tool('Build'));
   for (const name of ['Trains','Stations','Routes','Map','Settings']) {
     await click(name,'.toolbar');
-    assert.ok(await toolFits(name),name + ' opens without scrolling');
+    if (name === 'Trains') {
+      assert.ok(await run(`(() => {
+        const content = document.querySelector('section[aria-label=Trains] .content');
+        const last = content.querySelector('.entry:last-child');
+        content.scrollTop = content.scrollHeight;
+        return content.scrollWidth <= content.clientWidth &&
+          last.getBoundingClientRect().bottom <= content.getBoundingClientRect().bottom;
+      })()`),'The full train catalog can be reached by scrolling vertically');
+    } else {
+      assert.ok(await toolFits(name),name + ' opens without scrolling');
+    }
     await click('×',tool(name));
   }
   assert.equal(await backgroundOf('.game .map'), 'rgb(3, 25, 38)');
@@ -775,6 +789,11 @@ app.whenReady().then(async () => {
   await run("document.querySelector('[aria-label=\"Close Map\"]').click()");
   await click('City','.map-controls');
   await click('Build','.toolbar');
+  await field('Track type','maglev',tool('Build'));
+  assert.equal(await run("document.querySelector('section[aria-label=Build] input[type=number]').max"),'2');
+  await field('Track type','high-speed',tool('Build'));
+  assert.equal(await run("document.querySelector('section[aria-label=Build] input[type=number]').max"),'4');
+  await field('Track type','standard',tool('Build'));
   await click('Station',tool('Build'));
   assert.ok(await run(`(() => {
     const labels = [...document.querySelectorAll('section[aria-label=Build] .fields label')];
@@ -786,9 +805,17 @@ app.whenReady().then(async () => {
       platformsRow.left === tracksRow.left && platformsRow.top >= tracksRow.bottom;
   })()`),'Platforms is directly below Parallel tracks');
   await field('Parallel tracks','2',tool('Build'));
+  await field('Platform preset','xoox',tool('Build'));
+  assert.deepEqual(await run(`[...document.querySelectorAll('.platform-layout button[aria-pressed=true]')]
+    .map(button => button.getAttribute('aria-label'))`),['Left of track 1','Right of track 2']);
+  await field('Platform preset','oxo',tool('Build'));
+  await field('Parallel tracks','1',tool('Build'));
+  await field('Platform preset','xo',tool('Build'));
+  await field('Parallel tracks','2',tool('Build'));
   assert.deepEqual(await run(`(() => {
     const layout = document.querySelector('.platform-layout');
-    const platforms = layout.parentElement.previousElementSibling.querySelector('input');
+    const platforms = [...document.querySelectorAll('section[aria-label=Build] label')]
+      .find(label => label.firstElementChild?.textContent === 'Platforms').querySelector('input');
     layout.querySelector('[aria-label="Between tracks 1 and 2"]').click();
     return [platforms.max,platforms.value,layout.querySelectorAll('button').length,
       layout.querySelector('[aria-label="Between tracks 1 and 2"]').getAttribute('aria-pressed')];
@@ -989,13 +1016,13 @@ app.whenReady().then(async () => {
   await constructionShortcut();
   await constructionShortcut();
   await click('Track',tool('Build'));
+  if (!await advancedIsOn()) await toggleBuildAdvanced();
   await field('Parallel tracks','6',tool('Build'));
   await mapClick(360,400);
   await mapClick(570,400);
   await click('Station',tool('Build'));
   assert.equal(await run(`[...document.querySelectorAll('section[aria-label=Build] label')]
     .find(label => label.firstElementChild?.textContent === 'Parallel tracks').querySelector('input').value`),'4');
-  await toggleBuildAdvanced();
   await field('Station name','',tool('Build'));
   await field('Parallel tracks','2',tool('Build'));
   await mapClick(570,400);
@@ -1112,7 +1139,41 @@ app.whenReady().then(async () => {
     .some(button => button.textContent === 'Build project')`),'Redo finishes construction again');
   await click('Trains','.toolbar');
   assert.ok(await run(`!document.querySelector('section[aria-label=Trains]').textContent.includes('$')`));
+  const carCounter = await run(`(() => {
+    const row = document.querySelector('section[aria-label=Trains] .entry');
+    const input = row.querySelector('input');
+    const [minus,plus] = row.querySelectorAll('.number-step');
+    const shiftClick = button => button.dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}));
+    const values = [input.valueAsNumber];
+    plus.click();
+    values.push(input.valueAsNumber);
+    shiftClick(plus);
+    values.push(input.valueAsNumber);
+    shiftClick(plus);
+    values.push(input.valueAsNumber);
+    shiftClick(minus);
+    values.push(input.valueAsNumber);
+    shiftClick(minus);
+    values.push(input.valueAsNumber);
+    return {
+      values,
+      dimensions:[...input.closest('.integer-field').querySelectorAll('input,button')]
+        .map(node => [node.offsetWidth,node.offsetHeight]),
+      besideName:row.querySelector('strong').getBoundingClientRect().right <=
+        input.closest('.integer-field').getBoundingClientRect().left,
+    };
+  })()`);
+  assert.deepEqual(carCounter,{values:[2,3,13,16,6,2],dimensions:counterDimensions,besideName:true});
   await click('Add',tool('Trains')+' .entry');
+  await click('Custom',tool('Trains'));
+  await field('Engine','hybrid-commuter',tool('Trains'));
+  await field('Class','business',tool('Trains'));
+  await click('Add car',tool('Trains'));
+  await field('Car 2','cafe',tool('Trains'));
+  await click('Add to fleet',tool('Trains'));
+  await click('Fleet',tool('Trains'));
+  assert.match(await run("document.querySelector('section[aria-label=Trains]').textContent"),/Custom Hybrid Commuter.*Single Decker · Business, Cafe/);
+  await click('Catalog',tool('Trains'));
   await click('Routes','.toolbar');
   await click('Create route',tool('Routes'));
   const branchGroupOptions = () => run(`(() => {
@@ -1259,7 +1320,9 @@ app.whenReady().then(async () => {
   assert.deepEqual(saved.stations.map(station => station.platformWidth),['wide','wide']);
   assert.deepEqual(saved.stations.map(station => station.name),['West Station',localStationName]);
   assert.equal(saved.tracks.length,1);
-  assert.equal(saved.fleet.length,1);
+  assert.deepEqual(saved.fleet.map(unit => unit.modelId),['diesel','custom']);
+  assert.equal(saved.fleet[1].engine,'hybrid-commuter');
+  assert.deepEqual(saved.fleet[1].consist,[{type:'single',seating:'business'},{type:'cafe',seating:null}]);
   assert.equal(saved.budget,250000000,'Construction and fleet changes leave the stored balance alone');
   assert.equal(saved.financesEnabled,true);
   assert.equal(saved.units,'metric');
