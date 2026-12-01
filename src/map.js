@@ -12,6 +12,10 @@ export const layerOptions = {
   states:'State borders', counties:'County borders', zips:'ZIP Code areas', landUse:'Land-use colors',
 };
 const gridSteps = [.0002,.0005,.001,.002,.005,.01,.02,.05,.1,.2,.5,1,2];
+export const stationPlatformStyles = {
+  built:{label:'Station platform',color:'#91b4c7'},
+  draft:{label:'Draft platform',color:'#e4b96b'},
+};
 export const railPowerStyles = {
   none:{color:'#c4ced5',label:'No power'},
   'third rail':{color:'#9acac1',label:'3R'},
@@ -479,7 +483,7 @@ export function drawMap(canvas, camera, world, options = {}) {
     if (layers.stationFootprints === false && !draft) return;
     if (!pathVisible(item.points,Math.max(margin,(item.lanes*5+12)*localZoom))) return;
     const color = draft ? '#f3cd7c' : '#a9d5f5';
-    const platformColor = draft ? '#e4b96b' : '#91b4c7';
+    const {color:platformColor} = stationPlatformStyles[draft ? 'draft' : 'built'];
     const paths = spacing < 1.3 ? [item.points] : parallelTrackPaths(item);
     const weight = Math.max(2,3*localZoom);
     const blocks = stationPlatformBlocks(item);
@@ -637,8 +641,12 @@ export function drawMap(canvas, camera, world, options = {}) {
       drawRouteSymbol(ctx,route,x,y,{width,height});
     }
   }
-  if (layers.trains !== false) {
-    for (const train of options.trains ?? []) mark(train.point,4,train.color);
+  if (mapLayerEnabled(layers,'trains')) {
+    for (const {point,color} of options.trains ?? []) {
+      mark(point,8,'#031926');
+      mark(point,6,'#edf4f8');
+      mark(point,4,color);
+    }
   }
   return projection;
 }

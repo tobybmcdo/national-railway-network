@@ -10,7 +10,7 @@ import { stationAreaName } from './station-names.js';
 import { allStations, nearbyStationGroup, stationGroups } from './station-groups.js';
 import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverOnTrack, elevationAt, elevationNames, elevationProfile, elevationType, mercator, geographic, maximumGrade, stationLaneMapping, stationOnTrack, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches, validateElevationClearance } from './geometry.js';
 import { compileServices, demandLevels, demandServicesFor, getActiveTrains, maximumServiceTrains, periodIsActive, validateRoute } from './simulation.js';
-import { drawMap, drawRouteSymbol, layerOptions, railPowerStyles } from './map.js';
+import { drawMap, drawRouteSymbol, layerOptions, railPowerStyles, stationPlatformStyles } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
 import { boundaryLayers, mapLayerEnabled } from './geography-layers.js';
 import { findToolPosition, toolGap } from './tool-layout.js';
@@ -475,7 +475,9 @@ function trackKeyView() {
     div('track-key-group',keyItem('At grade',{'data-elevation':'surface'}),
       keyItem('Elevated',{'data-elevation':'elevated'}),keyItem('Tunnel',{'data-elevation':'tunnel'})),
     div('track-key-group',...Object.entries(railPowerStyles).map(([power,{color}]) =>
-      keyItem(powerNames[power],null,color)),keyItem('Change',{'data-joint':''})));
+      keyItem(powerNames[power],null,color)),keyItem('Change',{'data-joint':''})),
+    div('track-key-group',...Object.values(stationPlatformStyles).map(({label,color}) =>
+      keyItem(label,null,color))));
 }
 function updateTrackKey() {
   const key = app.querySelector('.track-key');
@@ -532,7 +534,8 @@ function repaint(fromFrame = false) {
     inactiveDrafts:windows.has('Build')
       ? world.projects.flatMap(project => project.id === selectedProject ? [] : project.items)
       : [],
-    routes:[...current.values()],trains:getActiveTrains(schedules,world.clock),
+    routes:[...current.values()],
+    trains:mapLayerEnabled(world.layers,'trains') ? getActiveTrains(schedules,world.clock) : [],
   });
   const latitude = view.unproject({x:0,y:canvas.clientHeight-24}).lat;
   const bars = viewport.querySelector('.map-scale').children;
@@ -2319,7 +2322,7 @@ function stopEditor(stops, render) {
   ];
 }
 function mapView() {
-  const control = id => toggle(layerOptions[id],mapLayerEnabled(world.layers,id),value => {
+  const control = id => (id === 'trains' ? switchToggle : toggle)(layerOptions[id],mapLayerEnabled(world.layers,id),value => {
     world.layers[id] = value;
     repaint();
   });
