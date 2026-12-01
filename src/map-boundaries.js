@@ -75,11 +75,38 @@ export function boundaryLabelAnchors(groups,x,y,width,height,zoom) {
 }
 
 export function strokeBoundaryGroups(ctx, groups, x, y, width, height, zoom) {
-  const halfWidth = (width/2+2)/zoom;
-  const halfHeight = (height/2+2)/zoom;
+  // Clip before stroking so the canvas only dashes nearby geometry.
+  const padding = 16;
+  const halfWidth = (width/2+padding)/zoom;
+  const halfHeight = (height/2+padding)/zoom;
+  const visible = new Path2D();
   for (const [left,top,right,bottom,data] of groups) {
-    if (left <= x+halfWidth && right >= x-halfWidth && top <= y+halfHeight && bottom >= y-halfHeight) {
-      ctx.stroke(paths(data));
+    if (left > x+halfWidth || right < x-halfWidth || top > y+halfHeight || bottom < y-halfHeight) continue;
+    for (const coordinates of data) {
+      let px = (coordinates[0]-x)*zoom+width/2;
+      let py = (coordinates[1]-y)*zoom+height/2;
+      let connected = false;
+      for (let i = 2; i < coordinates.length; i += 2) {
+        const dx = coordinates[i]*zoom;
+        const dy = coordinates[i+1]*zoom;
+        const [xStart,xEnd] = segmentRange(px,dx,-padding,width+padding);
+        const [yStart,yEnd] = segmentRange(py,dy,-padding,height+padding);
+        const start = Math.max(0,xStart,yStart);
+        const end = Math.min(1,xEnd,yEnd);
+        if (start < end) {
+          if (!connected || start > 0) visible.moveTo(px+start*dx,py+start*dy);
+          visible.lineTo(px+end*dx,py+end*dy);
+        }
+        connected = start < end && end === 1;
+        px += dx;
+        py += dy;
+      }
     }
   }
+  ctx.stroke(visible);
+}
+
+function segmentRange(origin,delta,min,max) {
+  if (delta === 0) return origin >= min && origin <= max ? [-Infinity,Infinity] : [Infinity,-Infinity];
+  return delta > 0 ? [(min-origin)/delta,(max-origin)/delta] : [(max-origin)/delta,(min-origin)/delta];
 }

@@ -8,7 +8,7 @@ import {
 import { formatLength, formatSpeed, mapScaleBars } from './units.js';
 import { stationAreaName } from './station-names.js';
 import { allStations, nearbyStationGroup, stationGroups } from './station-groups.js';
-import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverGeometry, mercator, geographic, overlapsTrackAtSameElevation, stationLaneMapping, stationOnTrack, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches } from './geometry.js';
+import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverOnTrack, elevationAt, elevationNames, elevationProfile, elevationType, mercator, geographic, maximumGrade, stationLaneMapping, stationOnTrack, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches, validateElevationClearance } from './geometry.js';
 import { compileServices, demandLevels, demandServicesFor, getActiveTrains, maximumServiceTrains, periodIsActive, validateRoute } from './simulation.js';
 import { drawMap, drawRouteSymbol, layerOptions, railPowerStyles } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
@@ -150,10 +150,48 @@ function action(label, fn, options = {}) {
   const button = element('button',{type:'button',class:options.primary ? 'primary' : '',title:options.title,'aria-label':options.label},label);
   if (options.active != null) button.setAttribute('aria-pressed',options.active);
   button.disabled = !!options.disabled;
-  button.addEventListener('click',async event => {
+  async function invoke(event) {
     try { await fn(event); } catch (error) { tell(error.message,options.placementNotice); }
-  });
+  }
+  button.addEventListener('click',invoke);
+  if (options.repeat) repeatOnHold(button,invoke);
   return button;
+}
+function repeatOnHold(button,invoke) {
+  let repeated = false;
+  button.addEventListener('click',event => {
+    if (event.detail && repeated) {
+      repeated = false;
+      event.stopImmediatePropagation();
+    }
+  },true);
+  button.addEventListener('pointerdown',event => {
+    if (!event.isPrimary || event.button !== 0 || button.disabled) return;
+    repeated = false;
+    const hold = new AbortController();
+    let timer;
+    function stop() {
+      clearTimeout(timer);
+      hold.abort();
+    }
+    function repeat() {
+      if (!button.isConnected || button.disabled) {
+        stop();
+        return;
+      }
+      repeated = true;
+      invoke(event);
+      timer = setTimeout(repeat,100);
+    }
+    const options = {capture:true,signal:hold.signal};
+    for (const type of ['pointerup','pointercancel']) {
+      window.addEventListener(type,release => {
+        if (release.pointerId === event.pointerId) stop();
+      },options);
+    }
+    window.addEventListener('blur',stop,options);
+    timer = setTimeout(repeat,350);
+  });
 }
 function input(type,value,attributes = {}) {
   const node = element('input',{type,...attributes});
@@ -182,17 +220,18 @@ function select(values, value) {
   }
   return node;
 }
-function field(label,control,{shiftStep = 1} = {}) {
-  const caption = element('label',{class:'field'},element('span',{},label),control);
+function field(label,control,{shiftStep = 1,detail} = {}) {
+  const caption = element('label',{class:'field'},element('span',{},label,detail),control);
   const numeric = control.type === 'number';
   if (!numeric && control.tagName !== 'SELECT') return caption;
   function nextValue(direction,steps = 1) {
     if (control.disabled) return null;
     if (numeric) {
+      const value = control.valueAsNumber;
+      if (control.step === 'any') return (Number.isFinite(value) ? value : 0)+direction*steps;
       const min = Number(control.min);
       const max = Number(control.max);
       const step = Number(control.step);
-      const value = control.valueAsNumber;
       if (!Number.isFinite(value)) return direction > 0 && max >= min ? min : null;
       const position = (value-min)/step;
       const target = min+(direction > 0 ? Math.floor(position)+steps : Math.ceil(position)-steps)*step;
@@ -224,7 +263,7 @@ function field(label,control,{shiftStep = 1} = {}) {
       if (numeric) control.value = value;
       else control.selectedIndex = value;
       for (const type of ['input','change']) control.dispatchEvent(new Event(type,{bubbles:true}));
-    },{label:name});
+    },{label:name,repeat:numeric});
     button.classList.add('field-step',numeric ? 'number-step' : 'dropdown-arrow');
     return button;
   }
@@ -369,6 +408,10 @@ function showUS(schedule = repaint) {
 function startWorld(id, value, view) {
   slot = id;
   world = value;
+  for (const item of [...world.tracks,...world.stations,...world.projects.flatMap(project => project.items)]) {
+    if (item.elevationMeters == null) Object.assign(item,elevationProfile(item.points,elevationAt(item),elevationAt(item)));
+    else item.elevation = elevationType(elevationAt(item,.5));
+  }
   const storedColors = localStorage.getItem(routeColorsKey());
   if (storedColors !== null) world.colors = JSON.parse(storedColors);
   speed = 0;
@@ -394,8 +437,8 @@ function startWorld(id, value, view) {
   const scale = element('div',{class:'map-scale',role:'group','aria-label':'Map scale'},
     div('map-scale-bar'),div('map-scale-bar'));
   viewport.append(div('map-bottom-left',div('map-controls',
-    action('+',() => zoomAt(1.6),{label:'Zoom in'}),
-    action('−',() => zoomAt(.625),{label:'Zoom out'}),
+    action('+',() => zoomAt(1.6),{label:'Zoom in',repeat:true}),
+    action('−',() => zoomAt(.625),{label:'Zoom out',repeat:true}),
     action('City',() => { finishZoom(); camera = {center:world.city,zoom:.024}; repaint(); }),
     action('U.S.',() => showUS())
   ),scale),hint,trackReadout);
@@ -556,6 +599,12 @@ function bindMap() {
   function updatePreview(point) {
     if (!placement || placement.end || ['delete','edit'].includes(placement.kind)) return;
     const position = mapPosition(point);
+    if (placement.kind === 'crossover') {
+      const target = crossoverTarget(position);
+      if (target) preview = crossoverOnTrack(target);
+      else clearPreview();
+      return;
+    }
     const {start,lanes} = placement;
     const target = snapped(position);
     if (target.incompatible || (start && (samePoint(start.point,target.point) ||
@@ -564,11 +613,8 @@ function bindMap() {
       hoveredConnection = target.item
         ? {...target,laneMap:placementLaneMapping(target,lanes,!start)} : target.trackPosition ? target : null;
       if (start) {
-        if (placement.kind === 'crossover' && !target.item) clearPreview();
-        else {
-          preview = placementPreview(target);
-          showPlacementReadout(point);
-        }
+        preview = placementPreview(target);
+        showPlacementReadout(point);
       }
     }
   }
@@ -641,23 +687,38 @@ function samePoint(a,b) {
   return a.lat === b.lat && a.lon === b.lon;
 }
 function placementPreview(end) {
-  if (placement.kind === 'crossover') {
-    return {kind:'track',lanes:placement.lanes,...crossoverGeometry(placement.start,end)};
-  }
   return {...placement,...sectionGeometry(end)};
+}
+function crossoverTarget(point) {
+  const drafts = activeDraft()?.items ?? [];
+  const tracks = tracksWithStationApproaches([...world.tracks,...drafts.filter(item => item.kind === 'track')],drafts);
+  return closestTrackPosition(point,tracks.filter(track => track.lanes >= 2 && !track.crossover),
+    12/camera.zoom,false,true);
+}
+function snapElevation(snap) {
+  return snap.item ? elevationAt(snap.item,snap.atStart ? 0 : 1) : snap.elevationMeters ?? elevationAt(placement);
+}
+function gradedGeometry(geometry,end) {
+  if (placement.kind === 'station') {
+    const elevation = elevationAt(placement);
+    return {...geometry,...elevationProfile(geometry.points,elevation,elevation)};
+  }
+  const start = snapElevation(placement.start);
+  const finish = snapElevation(end);
+  return {...geometry,...elevationProfile(geometry.points,start,finish)};
 }
 function sectionGeometry(end) {
   const {start,lanes,kind,platformSlots,platformWidth,customLength,stationTurn} = placement;
   if (start.trackPosition) {
-    const {track,trackType,power,elevation} = start.trackPosition.track;
+    const {track,trackType,power} = start.trackPosition.track;
     const platforms = Math.min(placement.platforms,lanes+1);
     const slots = stationPlatformSlots(lanes,platforms,platformSlots);
-    return {lanes,track,trackType,power,elevation,platforms,platformSlots:slots,
+    return gradedGeometry({lanes,track,trackType,power,platforms,platformSlots:slots,
       ...stationOnTrack(start.trackPosition,end.trackPosition,{lanes,platformSlots:slots,platformWidth,
-        sourceFirst:end.sourceFirst,stationFirst:end.stationFirst})};
+        sourceFirst:end.sourceFirst,stationFirst:end.stationFirst})},end);
   }
-  return trackSectionGeometry(start,end,lanes,kind,
-    kind === 'station' ? {platformSlots,platformWidth,customLength,stationTurn} : undefined);
+  return gradedGeometry(trackSectionGeometry(start,end,lanes,kind,
+    kind === 'station' ? {platformSlots,platformWidth,customLength,stationTurn} : undefined),end);
 }
 function showPlacementReadout({x,y}) {
   const station = preview.kind === 'station';
@@ -668,9 +729,10 @@ function showPlacementReadout({x,y}) {
   const details = [label];
   if (station) details.push(`Platform tracks: ${formatSpeed(stationPassSpeed(preview),world.units)}`);
   if (curve > 0) details.push(`Curve ${percent}`);
+  if (!station && preview.grade !== 0) details.push(`Grade ${Math.abs(preview.grade).toFixed(2)}%`);
   if (!station) details.push(curve > 0 ? `Curve limit ${formatSpeed(trackCurveSpeed(curve),world.units,true)}` : 'No curve limit');
   trackReadout.textContent = details.join(' · ');
-  trackReadout.classList.toggle('too-tight',curve > 100 || (station && !validStationLength(length)));
+  trackReadout.classList.toggle('too-tight',curve > 100 || Math.abs(preview.grade) > maximumGrade+1e-8 || (station && !validStationLength(length)));
   trackReadout.hidden = false;
   const left = x+14+trackReadout.offsetWidth <= viewport.clientWidth ? x+14 : x-14-trackReadout.offsetWidth;
   const top = y+14+trackReadout.offsetHeight <= viewport.clientHeight ? y+14 : y-14-trackReadout.offsetHeight;
@@ -682,21 +744,21 @@ function snapped(point) {
   if (placement.kind === 'station' && !placement.customLength && (!placement.start || placement.start.trackPosition)) {
     const source = placement.start?.trackPosition?.track;
     const radius = Math.min(100/Math.cos(point.lat*Math.PI/180),10/camera.zoom);
-    const trackPosition = closestTrackPosition(point,source ? [source] : world.tracks,radius,true);
+    const levelTracks = source ? [source] : world.tracks.filter(item => Math.abs(item.grade ?? 0) < 1e-8 &&
+      Math.abs(elevationAt(item)-elevationAt(placement)) < 1e-6);
+    const trackPosition = closestTrackPosition(point,levelTracks,radius,true);
     if (trackPosition) return {point:trackPosition.point,trackPosition};
     if (source) return {point};
   }
   const drafts = activeDraft()?.items ?? [];
   const tracks = tracksWithStationApproaches([...world.tracks,...drafts.filter(item => item.kind === 'track')],drafts);
   const items = [...world.stations,...tracks,...drafts.filter(item => item.kind === 'station')];
-  const crossover = placement.kind === 'crossover';
-  const candidates = crossover
-    ? items.filter(item => item.lanes >= 2 && item.id !== placement.start?.item.id)
-    : items.filter(item => !placement.customLength || item.kind === 'track');
-  const expected = crossover ? placement.start?.item : placement;
+  const candidates = items.filter(item => !placement.customLength || item.kind === 'track');
   const radius = Math.min(100,12/camera.zoom*Math.cos(point.lat*Math.PI/180));
-  const compatible = candidates.filter(item => !expected || sameTrackCharacteristics(item,expected));
-  return closestEndpoint(point,compatible,radius,placement.lanes) ??
+  const compatible = candidates.filter(item => sameTrackCharacteristics(item,placement));
+  const snap = closestEndpoint(point,compatible,radius,placement.lanes,elevationAt(placement));
+  if (snap && placement.kind === 'station' && Math.abs(snapElevation(snap)-elevationAt(placement)) > 1e-6) return {point,incompatible:true};
+  return snap ??
     (closestEndpoint(point,candidates,radius,placement.lanes) ? {point,incompatible:true} : {point});
 }
 function startPlacement(data) {
@@ -710,7 +772,7 @@ function updatePlacement() {
   if (placement) {
     const message = placement.kind === 'delete' ? 'Click a track or station in the selected draft to delete it.'
       : placement.kind === 'edit' ? 'Click built track, a station, or an item in the selected draft to edit it.'
-      : placement.kind === 'crossover' ? `Click the ${placement.start ? 'second' : 'first'} multi-track endpoint.`
+      : placement.kind === 'crossover' ? 'Hover over multi-track rail to preview a crossover. Click to place it.'
       : placement.end ? 'Choose the track connections in Build.'
       : placement.start?.trackPosition ? 'Click the station end on the same track.'
       : placement.customLength ? (placement.start ? 'Move the pointer to aim, then click to place the station.'
@@ -761,29 +823,24 @@ function place(point) {
     tell('Removed from the draft.',true);
     return;
   }
-  const end = snapped(point);
-  if (end.incompatible) throw new Error('Connected track and stations must match in track type, gauge, and elevation.');
-  const {start,lanes} = placement;
-  if (start?.trackPosition && !end.trackPosition) throw new Error('Choose an end on the same track, leaving room for the approach.');
   if (placement.kind === 'crossover') {
-    if (!end.item) throw new Error('Choose a compatible multi-track endpoint.');
-    if (!start) {
-      placement.start = {...end,laneMap:trackLaneMapping(end,2,true)};
-      hoveredConnection = null;
-      updatePlacement();
-      return;
-    }
-    if (samePoint(start.point,end.point)) throw new Error('Choose two different endpoints.');
-    const {track,trackType,power,elevation} = start.item;
-    finishPlacement({kind:'track',track,trackType,power,elevation,...crossoverGeometry(start,end)});
+    const target = crossoverTarget(point);
+    if (!target) throw new Error('Choose a section with at least two tracks.');
+    finishPlacement(crossoverOnTrack(target));
     return;
   }
+  const end = snapped(point);
+  if (!validBuildNumbers()) return;
+  if (end.incompatible) throw new Error('Connections must match in track type and gauge. Station connections must also match the selected elevation.');
+  const {start,lanes} = placement;
+  if (start?.trackPosition && !end.trackPosition) throw new Error('Choose an end on the same track, leaving room for the approach.');
   if (!start) {
     if (end.trackPosition && !activeDraft() && selectedProject !== '') {
       throw new Error('Choose a project in progress or select Create a project on placement.');
     }
     hoveredConnection = null;
     if (needsLaneMapping(end,lanes)) end.laneMap = placementLaneMapping(end,lanes,true);
+    if (!end.item) end.elevationMeters = elevationAt(placement);
     placement.start = end;
     updatePlacement();
     return;
@@ -879,10 +936,9 @@ function availableStationName(area) {
 function finishPlacement(geometry) {
   const {start,end,...data} = placement;
   const item = {...data,id:crypto.randomUUID(),...geometry};
+  validateConstructionItem(item,world.units);
   validateTrackConnections([...world.tracks,...world.stations,...(activeDraft()?.items ?? []),item],[item]);
-  const overlap = item.kind === 'track' && overlapsTrackAtSameElevation(item,[
-    ...world.tracks,...world.stations,...world.projects.flatMap(project => project.items),
-  ]);
+  validateElevationClearance([...world.tracks,...world.stations,...world.projects.flatMap(project => project.items)],[item]);
   const project = editConstruction(() => {
     const draft = activeDraft() ?? createProject();
     updateDraftItems(draft,[...draft.items,item]);
@@ -895,7 +951,7 @@ function finishPlacement(geometry) {
     refresh('Stations');
     refresh('Routes');
   }
-  tell(overlap ? `Added to ${project.name}. Tracks overlap at the same elevation.` : `Added to ${project.name}.`,true);
+  tell(`Added to ${project.name}.`,true);
 }
 function createProject(name = `Project ${world.projects.length+1}`) {
   const project = {id:crypto.randomUUID(),name,items:[]};
@@ -907,7 +963,8 @@ function updateDraftItems(project,items) {
   world.projects = world.projects.map(draft => draft === project ? {...draft,items} : draft);
 }
 function removeDraftItem(project,item) {
-  editConstruction(() => updateDraftItems(project,project.items.filter(other => other.id !== item.id)));
+  editConstruction(() => updateDraftItems(project,project.items.filter(other =>
+    other.id !== item.id && other.crossover?.itemId !== item.id)));
   for (const tool of ['Projects','Stations','Routes']) refresh(tool);
   repaint();
 }
@@ -1316,7 +1373,18 @@ function infrastructureEditor(target) {
   const station = item.kind === 'station';
   const name = station ? input('text',item.name,{maxlength:60,required:''}) : null;
   const power = select(Object.entries(powerTypes),normalizedPower(item.power));
-  const elevation = select([['surface','At grade'],['elevated','Elevated'],['tunnel','Tunnel']],item.elevation);
+  const unit = world.units === 'metric' ? 'm' : 'ft';
+  const metersPerUnit = unit === 'm' ? 1 : .3048;
+  const elevation = fraction => `${Number((elevationAt(item,fraction)/metersPerUnit).toFixed(2))} ${unit}`;
+  const elevations = item.grade ? `${elevation(0)} → ${elevation(1)} · Grade ${Math.abs(item.grade).toFixed(2)}%` : elevation(0);
+  const editableElevation = project && !item.trackReplacement && !item.laneConnection && !item.trackApproaches?.length;
+  function elevationInput(fraction) {
+    const control = input('number',Number((elevationAt(item,fraction)/metersPerUnit).toFixed(6)),{required:'',step:'any'});
+    control.defaultValue = control.value;
+    return control;
+  }
+  const startElevation = editableElevation ? elevationInput(0) : null;
+  const endElevation = editableElevation && !station ? elevationInput(1) : null;
   const types = Object.entries(trackTypes).filter(([,type]) => item.customLength || item.lanes <= type.maxLanes);
   if (item.trackType == null && item.lanes > trackTypes.standard.maxLanes) types.unshift(['',{name:'Standard'}]);
   const type = select(types.map(([id,trackType]) => [id,trackType.name]),item.trackType ?? (item.lanes > 4 ? '' : 'standard'));
@@ -1329,17 +1397,24 @@ function infrastructureEditor(target) {
   updateGauge();
   const save = action('Apply changes',() => {
     if (name && !name.reportValidity()) return;
+    if ([startElevation,endElevation].some(control => control && !control.reportValidity())) return;
     const updated = {...item,power:power.value === normalizedPower(item.power) ? item.power : power.value};
+    if (startElevation) {
+      const meters = (control,fraction) => control.value === control.defaultValue ? elevationAt(item,fraction) : control.valueAsNumber*metersPerUnit;
+      const start = meters(startElevation,0);
+      Object.assign(updated,elevationProfile(item.points,start,endElevation ? meters(endElevation,1) : start));
+    }
     if (name) updated.name = name.value.trim();
     if (!item.trackReplacement) {
       updated.track = gauge.value;
       updated.trackType = type.value || undefined;
-      updated.elevation = elevation.value;
     }
     validateConstructionItem(updated,world.units);
-    if (!sameTrackCharacteristics(item,updated)) {
+    const elevationChanged = elevationAt(item) !== elevationAt(updated) || elevationAt(item,1) !== elevationAt(updated,1);
+    if (!sameTrackCharacteristics(item,updated) || elevationChanged) {
       validateTrackConnections([...world.tracks,...world.stations,...(project?.items ?? [])], [updated]);
     }
+    if (elevationChanged) validateElevationClearance([...world.tracks,...world.stations,...world.projects.flatMap(draft => draft.items)],[updated]);
     if (project) {
       editConstruction(() => updateDraftItems(project,project.items.map(candidate => candidate.id === item.id ? updated : candidate)));
     } else {
@@ -1361,7 +1436,10 @@ function infrastructureEditor(target) {
     tell(station ? 'Station updated.' : 'Track updated.',true);
   },{primary:true,placementNotice:true});
   return [title(station ? 'Edit station' : 'Edit track'),div('fields',name && field('Station name',name),
-    field('Electrification',power),!item.trackReplacement && field('Elevation',elevation),
+    div('stack',field('Electrification',power),startElevation ?
+      field(`${station ? 'Elevation' : 'Start elevation'} (${unit})`,startElevation) :
+      div('field',element('span',{},'Elevation'),small(elevations)),
+    endElevation && field(`End elevation (${unit})`,endElevation)),
     !item.trackReplacement && field('Track type',type),!item.trackReplacement && field('Track Gauge',gauge)),
     div('row',save,action('Deselect',cancelPlacement))];
 }
@@ -1413,12 +1491,15 @@ function buildView(state, render, custom = false) {
   const lanes = integer(Math.min(state.lanes ?? 1,maxLanes),1,maxLanes);
   const track = select([['standard','Standard'],['narrow','Narrow']],advancedSettings && trackType.value === 'standard' ? state.track : 'standard');
   const power = select(Object.entries(powerTypes),state.power);
-  const elevation = select([['surface','At grade'],['elevated','Elevated'],['tunnel','Tunnel']],state.elevation);
   const name = input('text',state.name ?? '',{maxlength:60,placeholder:'Optional'});
   const platforms = integer(state.platforms ?? 1,1,maxLanes+1);
   const platformWidth = select([['normal','Normal'],['narrow','Narrow'],['wide','Wide']],state.platformWidth ?? 'normal');
   const lengthUnit = world.units === 'metric' ? 'm' : 'ft';
   const metersPerUnit = lengthUnit === 'm' ? 1 : .3048;
+  const elevation = input('number',Number(((state.elevationMeters ?? 0)/metersPerUnit).toFixed(6)),{required:'',step:'any'});
+  const elevationName = () => elevationNames[elevationType(elevation.valueAsNumber*metersPerUnit)];
+  const elevationLabel = element('small',{class:'elevation-classification'},elevationName());
+  const elevationField = field(`Elevation (${lengthUnit})`,elevation,{detail:elevationLabel});
   const stationLength = custom ? integer(Math.round((state.customLength ?? 200)/metersPerUnit),
     Math.ceil(minimumStationLength/metersPerUnit),Math.floor(maximumStationLength/metersPerUnit)) : null;
   const stationTurn = custom ? select([[0,'Straight'],...[15,30,45,60,90].flatMap(degrees => [
@@ -1430,7 +1511,8 @@ function buildView(state, render, custom = false) {
   const presetField = isStation ? div('',field('Platform preset',layoutPreset)) : null;
   const stationName = () => advancedSettings ? name.value.trim() : '';
   const placementSettings = () => ({
-    kind:mode.toLowerCase(),lanes:Number(lanes.value),track:track.value,power:power.value,elevation:elevation.value,
+    kind:mode.toLowerCase(),lanes:Number(lanes.value),track:track.value,power:power.value,
+    elevation:elevationType(state.elevationMeters ?? 0),elevationMeters:state.elevationMeters ?? 0,
     trackType:custom || Number(lanes.value) <= trackTypes[trackType.value].maxLanes ? trackType.value : undefined,
     ...(mode === 'Station' ? {name:stationName(),platforms:Number(platforms.value),
       platformSlots:state.platformSlots,platformWidth:platformWidth.value} : {}),
@@ -1504,10 +1586,14 @@ function buildView(state, render, custom = false) {
   for (const [key,control] of Object.entries({lanes,track,power,elevation,name,platforms,platformWidth})) {
     control.addEventListener('input',() => {
       if (control.type === 'number' && !control.validity.valid) return;
-      state[key] = control.value;
+      if (key === 'elevation') {
+        state.elevationMeters = elevation.valueAsNumber*metersPerUnit;
+        elevationLabel.textContent = elevationName();
+      } else state[key] = control.value;
       if (key === 'lanes' || key === 'platforms') updatePlatforms();
       const settings = placementSettings();
-      const sameTrack = sameTrackCharacteristics(placement,settings);
+      const sameTrack = sameTrackCharacteristics(placement,settings) &&
+        (!isStation || elevationAt(placement) === elevationAt(settings));
       const sameLanes = placement.lanes === settings.lanes;
       const hadEnd = !!placement.end;
       const start = sameTrack ? placement.start : undefined;
@@ -1521,7 +1607,7 @@ function buildView(state, render, custom = false) {
         preview = placementPreview(end);
         repaint();
       }
-      if (!sameTrack || (!sameLanes && (start?.item || hadEnd))) render();
+      if ((!sameTrack && key !== 'elevation') || hadEnd && !end || (!sameLanes && (start?.item || hadEnd))) render();
       else if (custom && key === 'lanes') {
         const panel = windows.get('Stations').panel;
         const width = Math.min(toolBounds().width,Math.max(350,settings.lanes*18+48));
@@ -1531,7 +1617,7 @@ function buildView(state, render, custom = false) {
   }
   const settings = placementSettings();
   if (placement?.kind !== kind || !!placement.customLength !== custom || placement.lanes !== settings.lanes ||
-      !sameTrackCharacteristics(placement,settings)) {
+      !sameTrackCharacteristics(placement,settings) || elevationAt(placement) !== elevationAt(settings)) {
     startPlacement(settings);
   }
   if (mode === 'Station' && placement.name !== stationName()) {
@@ -1555,7 +1641,7 @@ function buildView(state, render, custom = false) {
     custom ? field('Platform width',platformWidth) : null,
     custom ? field(`Station length (${lengthUnit})`,stationLength) : null,curveField,
     field('Track type',trackType),advancedSettings && trackType.value === 'standard' ? field('Track Gauge',track) : null,
-    field('Electrification',power),field('Elevation',elevation),
+    div('stack build-elevation-stack',field('Electrification',power),elevationField),
     isStation && advancedSettings ? field('Station name',name) : null,
     custom ? diagram : null),
     endConnectionControls(end),
@@ -2237,23 +2323,6 @@ function mapView() {
     world.layers[id] = value;
     repaint();
   });
-  const controls = Object.keys(layerOptions).filter(id => !boundaryLayers.includes(id)).map(control);
-  const boundaries = element('fieldset',{class:'map-boundaries'},
-    element('legend',{},'Boundaries'),
-    div('stack',boundaryLayers.map(control),small('Zoom in to see border labels and ZIP Code areas.')));
-  const legend = div('map-legend',Object.values(landUseStyles).map(({label,color}) => {
-    const swatch = element('span',{class:'map-swatch','aria-hidden':'true'});
-    swatch.style.backgroundColor = color;
-    return element('small',{},swatch,label);
-  }));
-  return [...controls,boundaries,legend];
-}
-function settingsView(state, render) {
-  const appearance = select([['standard','Standard'],['contrast','High contrast']],document.documentElement.dataset.theme);
-  appearance.addEventListener('change',() => {
-    world.theme = appearance.value;
-    document.documentElement.dataset.theme = appearance.value;
-  });
   function updateKeyLayout() {
     const height = viewport.clientHeight;
     updateTrackKey();
@@ -2268,6 +2337,25 @@ function settingsView(state, render) {
   trackKeyPlacement.addEventListener('change',() => {
     world.trackKeyPlacement = trackKeyPlacement.value;
     updateKeyLayout();
+  });
+  const trackLayers = ['tracks','trackLabels','stationNames','stationFootprints','trains','routes','arrows'];
+  const track = element('fieldset',{class:'map-layer-group'},element('legend',{},'Track'),
+    div('stack',trackLayers.map(control),trackKey,field('Track key position',trackKeyPlacement)));
+  const controls = Object.keys(layerOptions).filter(id => !trackLayers.includes(id) && !boundaryLayers.includes(id)).map(control);
+  const boundaries = element('fieldset',{class:'map-layer-group'},element('legend',{},'Boundaries'),
+    div('stack',boundaryLayers.map(control),small('Zoom in to see border labels and ZIP Code areas.')));
+  const legend = div('map-legend',Object.values(landUseStyles).map(({label,color}) => {
+    const swatch = element('span',{class:'map-swatch','aria-hidden':'true'});
+    swatch.style.backgroundColor = color;
+    return element('small',{},swatch,label);
+  }));
+  return [track,...controls,boundaries,legend];
+}
+function settingsView(state, render) {
+  const appearance = select([['standard','Standard'],['contrast','High contrast']],document.documentElement.dataset.theme);
+  appearance.addEventListener('change',() => {
+    world.theme = appearance.value;
+    document.documentElement.dataset.theme = appearance.value;
   });
   async function readSnapshots() {
     state.snapshots = await Promise.all(['auto','previous'].map(async type => ({type,snapshot:await saves.load(slot,type)})));
@@ -2301,8 +2389,7 @@ function settingsView(state, render) {
   units.firstElementChild.setAttribute('aria-label','Use imperial units');
   units.prepend(element('span',{},'Metric'));
   units.append(element('span',{},'Imperial'));
-  return [field('Appearance',appearance),units,field('Train assignment',assignment),trackKey,
-    field('Track key position',trackKeyPlacement),div('settings-option',finances,
+  return [field('Appearance',appearance),units,field('Train assignment',assignment),div('settings-option',finances,
     small('Catalog train purchases use your budget when enabled.')),action('Save game',async () => {
     await saves.save(slot,world);
     tell('Game saved.');

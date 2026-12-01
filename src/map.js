@@ -1,12 +1,12 @@
-import { createProjection, mercator, parallelTrackPaths, stationPlatformBlocks, trackSpacing, tracksWithStationApproaches } from './geometry.js';
-import { cities, endpoint, normalizedPower, stationCenter } from './railway.js';
+import { createProjection, elevationNames, mercator, parallelTrackPaths, stationPlatformBlocks, trackSpacing, tracksWithStationApproaches } from './geometry.js';
+import { cities, endpoint, normalizedPower, stationCenter, stationPathHalves } from './railway.js';
 import { stationGroups } from './station-groups.js';
 import { basemapRevision, drawBasemap, drawNationalBorders, drawNationalMap } from './basemap.js';
 import { mapLayerEnabled, placeLabelStyle } from './geography-layers.js';
 import { boundaryLabelAnchors } from './map-boundaries.js';
 
 export const layerOptions = {
-  tracks:'Track', trains:'Moving trains', routes:'Route lines', arrows:'Route direction',
+  tracks:'Track', trackLabels:'Electrification and elevation labels', trains:'Moving trains', routes:'Route lines', arrows:'Route direction',
   stationNames:'Station names', stationFootprints:'Station footprints', cities:'Place names',
   roads:'Roads', buildings:'Buildings', terrain:'Terrain relief', water:'Water', green:'Parks and woodland',
   states:'State borders', counties:'County borders', zips:'ZIP Code areas', landUse:'Land-use colors',
@@ -14,9 +14,9 @@ export const layerOptions = {
 const gridSteps = [.0002,.0005,.001,.002,.005,.01,.02,.05,.1,.2,.5,1,2];
 export const railPowerStyles = {
   none:{color:'#c4ced5',label:'No power'},
-  'third rail':{color:'#71dbc7',label:'3R'},
-  'low-voltage':{color:'#efbb70',label:'LV'},
-  'high-voltage':{color:'#c1a0ef',label:'HV'},
+  'third rail':{color:'#9acac1',label:'3R'},
+  'low-voltage':{color:'#d5bd9b',label:'LV'},
+  'high-voltage':{color:'#beb0d3',label:'HV'},
 };
 const metersPerDegree = mercator({lat:0,lon:1}).x;
 const basemapLayers = ['states','counties','zips','landUse','water','terrain','roads','buildings','green','cities'];
@@ -149,18 +149,27 @@ function drawBorderLabels(ctx,camera,width,height,layers,boundaries,occupied) {
   ctx.fillStyle = '#cbd7e0';
   for (const boundaries of groups) {
     for (const anchor of boundaryLabelAnchors(boundaries,x,-y,width,height,zoom)) {
+      const {nx,ny} = anchor;
+      const direction = ny < 0 ? -1 : 1;
+      const angle = Math.atan2(-nx*direction,Math.abs(ny));
       const labels = anchor.pair.map((name,index) => {
         const half = ctx.measureText(name).width/2+3;
-        const offset = (8+Math.abs(anchor.nx)*half+Math.abs(anchor.ny)*7)*(index ? -1 : 1);
-        const x = anchor.x+anchor.nx*offset;
-        const y = anchor.y+anchor.ny*offset;
-        return {name,x,y,left:x-half,right:x+half,top:y-7,bottom:y+7};
+        const offset = index ? -15 : 15;
+        const x = anchor.x+nx*offset;
+        const y = anchor.y+ny*offset;
+        const extentX = Math.abs(ny)*half+Math.abs(nx)*7;
+        const extentY = Math.abs(nx)*half+Math.abs(ny)*7;
+        return {name,x,y,left:x-extentX,right:x+extentX,top:y-extentY,bottom:y+extentY};
       });
       if (labels.some(box => box.left < 0 || box.right > width || box.top < 0 || box.bottom > height ||
         occupied.some(other => labelOverlap(box,other)))) continue;
       for (const label of labels) {
-        ctx.strokeText(label.name,label.x,label.y);
-        ctx.fillText(label.name,label.x,label.y);
+        ctx.save();
+        ctx.translate(label.x,label.y);
+        ctx.rotate(angle);
+        ctx.strokeText(label.name,0,0);
+        ctx.fillText(label.name,0,0);
+        ctx.restore();
         occupied.push(label);
       }
     }
@@ -346,12 +355,16 @@ export function drawMap(canvas, camera, world, options = {}) {
   ],pending);
   const trackWeight = 1.5;
   const backingWeight = Math.max(5,(trackSpacing + 1.5)*localZoom + trackWeight);
+  const tunnelDashScale = .35+.65*Math.max(0,Math.min(1,(localZoom-.05)/.45));
+  const tunnelDash = [5*tunnelDashScale,4*tunnelDashScale];
   function visibleTrackPaths(item) {
     const paths = spacing < 1.3 ? [item.points] : parallelTrackPaths(item);
     return paths.filter(points => backingWeight > margin || pathVisible(points));
   }
   function trackStyle(item) {
-    return {elevation:item.elevation ?? 'surface',color:railPowerStyles[normalizedPower(item.power)]?.color ?? '#ffffff'};
+    const elevation = item.elevation === 'deep-tunnel' || item.elevation === 'cut-and-cover'
+      ? 'tunnel' : item.elevation ?? 'surface';
+    return {elevation,color:railPowerStyles[normalizedPower(item.power)]?.color ?? '#ffffff'};
   }
   function styledTrackPaths(items) {
     const groups = new Map();
@@ -382,13 +395,20 @@ export function drawMap(canvas, camera, world, options = {}) {
     context.lineWidth = weight;
     context.stroke(path);
   }
+  function strokeTunnelRail(context,path,color,weight) {
+    context.save();
+    // Flat ends keep stroke thickness from changing the visible dash and gap lengths.
+    context.lineCap = 'butt';
+    context.setLineDash(tunnelDash);
+    strokeTracks(context,path,color,weight);
+    context.restore();
+  }
   function strokeRail(context,path,style,backing,weight) {
-    context.setLineDash(style.elevation === 'tunnel' ? [5,4] : []);
     if (backing) {
       if (style.elevation === 'elevated') strokeTracks(context,path,'#9aaab5',backingWeight+2.5);
       strokeTracks(context,path,'#18212b',backingWeight);
-    } else strokeTracks(context,path,style.color,weight);
-    context.setLineDash([]);
+    } else if (style.elevation === 'tunnel') strokeTunnelRail(context,path,style.color,weight);
+    else strokeTracks(context,path,style.color,weight);
   }
   function line(points,color,weight) {
     strokeTracks(ctx,trackPath([points]),color,weight);
@@ -396,9 +416,10 @@ export function drawMap(canvas, camera, world, options = {}) {
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  const activePaths = styledTrackPaths(tracks);
+  const activePaths = styledTrackPaths(tracks.filter(item => !item.crossover));
   for (const {path,style} of activePaths) strokeRail(ctx,path,style,true);
-  const inactivePaths = styledTrackPaths((options.inactiveDrafts ?? []).filter(item => item.kind === 'track'));
+  const inactiveDrafts = options.inactiveDrafts ?? [];
+  const inactivePaths = styledTrackPaths(inactiveDrafts.filter(item => item.kind === 'track' && !item.crossover));
   if (inactivePaths.length) {
     let layer = inactiveTrackLayers.get(canvas);
     if (!layer) {
@@ -423,6 +444,32 @@ export function drawMap(canvas, camera, world, options = {}) {
     ctx.globalAlpha = 1;
   }
   for (const {path,style} of activePaths) strokeRail(ctx,path,style,false,trackWeight);
+  for (const item of [...inactiveDrafts,...tracks]) {
+    if (!item.crossover || !pathVisible(item.points)) continue;
+    const color = item === options.preview ? '#f3cd7c' : trackStyle(item).color;
+    const start = project(item.points[0]);
+    const end = project(item.points.at(-1));
+    const dx = end.x-start.x;
+    const dy = end.y-start.y;
+    const length = Math.hypot(dx,dy);
+    ctx.globalAlpha = inactiveDrafts.includes(item) ? .35 : 1;
+    if (spacing < 4 || length < 12) {
+      ctx.save();
+      ctx.translate(start.x+dx/2,start.y+dy/2);
+      ctx.rotate(Math.atan2(dy,dx));
+      ctx.beginPath();
+      ctx.moveTo(-6,-3);
+      ctx.lineTo(6,3);
+      ctx.moveTo(-6,3);
+      ctx.lineTo(6,-3);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = trackWeight;
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      strokeRail(ctx,trackPath(parallelTrackPaths(item)),{...trackStyle(item),color},false,trackWeight);
+    }
+  }
   ctx.restore();
   drawLabels();
 
@@ -453,10 +500,18 @@ export function drawMap(canvas, camera, world, options = {}) {
       ctx.restore();
     } else {
       const rails = paths.filter(points => weight > margin || pathVisible(points));
-      ctx.setLineDash(style.elevation === 'tunnel' ? [5,4] : draft ? [7,5] : []);
-      if (style.elevation === 'elevated' && rails.length) strokeTracks(ctx,trackPath(rails),'#9aaab5',weight+2.5);
-      for (const points of rails) line(points,item.power == null ? color : style.color,weight);
-      ctx.setLineDash([]);
+      ctx.save();
+      const railColor = item.power == null ? color : style.color;
+      if (style.elevation === 'tunnel') {
+        const railPath = trackPath(rails);
+        strokeRail(ctx,railPath,style,true);
+        strokeTunnelRail(ctx,railPath,railColor,weight);
+      } else {
+        ctx.setLineDash(draft ? [7,5] : []);
+        if (style.elevation === 'elevated' && rails.length) strokeTracks(ctx,trackPath(rails),'#9aaab5',weight+2.5);
+        for (const points of rails) line(points,railColor,weight);
+      }
+      ctx.restore();
       // Preserve a legible platform footprint when individual tracks are below pixel scale.
       for (const block of blocks) {
         if (!pathVisible(block)) continue;
@@ -469,13 +524,12 @@ export function drawMap(canvas, camera, world, options = {}) {
   }
   for (const item of world.stations) stationFootprint(item,false);
   for (const item of pending) if (item.kind === 'station') stationFootprint(item,true);
-  if (localZoom >= .24) {
+  if (localZoom >= .24 && mapLayerEnabled(layers,'trackLabels')) {
     const visible = [...tracks,...world.stations.filter(() => layers.stationFootprints !== false),
       ...pending.filter(item => item.kind === 'station')].filter(item => pathVisible(item.points));
     const joints = new Map();
     const occupied = new Set();
-    const elevationNames = {surface:'At grade',elevated:'Elevated',tunnel:'Tunnel'};
-    function railLabel(point,text,joint = false) {
+    function railLabel(point,tangentStart,tangentEnd,text,joint = false) {
       const {x,y} = project(point);
       if (x < 12 || y < 16 || x > width-12 || y > height-8) return;
       const slot = `${Math.floor(x/74)},${Math.floor(y/27)}`;
@@ -487,20 +541,28 @@ export function drawMap(canvas, camera, world, options = {}) {
         ctx.fillStyle = '#e9f3f0';
         ctx.fill();
       }
-      ctx.font = '10px system-ui';
-      ctx.textAlign = 'center';
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = '#031926';
-      ctx.strokeText(text,x,y-8);
+      const start = project(tangentStart), end = project(tangentEnd);
+      let angle = Math.atan2(end.y-start.y,end.x-start.x);
+      if (angle > Math.PI/2) angle -= Math.PI;
+      if (angle < -Math.PI/2) angle += Math.PI;
+      ctx.save();
+      ctx.translate(x,y);
+      ctx.rotate(angle);
+      ctx.strokeText(text,0,-7);
       ctx.fillStyle = '#e9f3f0';
-      ctx.fillText(text,x,y-8);
+      ctx.fillText(text,0,-7);
+      ctx.restore();
     }
     ctx.save();
+    ctx.font = '8px system-ui';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#031926';
     for (const item of visible) {
       const power = normalizedPower(item.power);
       const elevation = item.elevation ?? 'surface';
       for (const path of spacing < 1.3 ? [item.points] : parallelTrackPaths(item)) {
-        for (const point of [path[0],path.at(-1)]) {
+        for (const [point,neighbor] of [[path[0],path[1]],[path.at(-1),path.at(-2)]]) {
           const key = `${item.track}/${item.trackType ?? 'standard'}/${endpoint(point)}`;
           const other = joints.get(key);
           if (!other) joints.set(key,{power,elevation});
@@ -510,17 +572,20 @@ export function drawMap(canvas, camera, world, options = {}) {
             if (other.power !== power && railPowerStyles[other.power] && railPowerStyles[power]) {
               labels.push(`${railPowerStyles[other.power].label} ↔ ${railPowerStyles[power].label}`);
             }
-            if (labels.length) railLabel(point,labels.join(' · '),true);
+            if (labels.length) railLabel(point,point,neighbor,labels.join(' · '),true);
           }
         }
       }
     }
     for (const item of visible) {
       const labels = [];
-      if (item.elevation === 'elevated' || item.elevation === 'tunnel') labels.push(elevationNames[item.elevation]);
+      if (item.elevation && item.elevation !== 'surface') labels.push(elevationNames[item.elevation]);
       const power = railPowerStyles[normalizedPower(item.power)];
       if (power) labels.push(power.label);
-      if (labels.length) railLabel(stationCenter(item),labels.join(' · '));
+      if (labels.length) {
+        const {before,after} = stationPathHalves(item.points);
+        railLabel(after[0],before.at(-2) ?? after[0],after[1] ?? after[0],labels.join(' · '));
+      }
     }
     ctx.restore();
   }

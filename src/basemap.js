@@ -188,13 +188,11 @@ export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
   const countyDash = closeZoom ? [1,4] : [];
   const strokeGroups = (groups,color,weight,dash = []) => {
     ctx.strokeStyle = color;
-    ctx.lineWidth = weight/zoom;
-    ctx.setLineDash(dash.map(length => length/zoom));
+    ctx.lineWidth = weight;
+    ctx.setLineDash(dash);
     strokeBoundaryGroups(ctx,groups,x,-y,width,height,zoom);
   };
   ctx.save();
-  ctx.translate(width/2-x*zoom,height/2+y*zoom);
-  ctx.scale(zoom,zoom);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   if (showCounties) {
@@ -206,9 +204,13 @@ export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
     strokeGroups(boundaries.states,countyColor,countyWeight,countyDash);
   }
   ctx.setLineDash([]);
+  ctx.save();
+  ctx.translate(width/2-x*zoom,height/2+y*zoom);
+  ctx.scale(zoom,zoom);
   ctx.strokeStyle = '#48687a';
   ctx.lineWidth = 1.4/zoom;
   ctx.stroke(boundaries.land);
+  ctx.restore();
   strokeGroups(boundaries.countries,closeZoom ? '#8b9aa8' : '#48687a',closeZoom ? 1.05 : 1.4);
   ctx.restore();
 }

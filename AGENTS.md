@@ -1,7 +1,7 @@
 # Project instructions
 
 - Build the game as a standalone desktop application that runs locally without requiring a web browser.
-- Always ask for permission before changing the UI design.
+- An explicit user request for a UI change authorizes that change. Ask for permission before making UI design changes outside the requested scope.
 - Use two consistent corner radius values across the UI: one shared by all buttons and one shared by all tool windows.
 - Unless otherwise specified, buttons should have no outline in their default state and show subtle visual emphasis on hover.
 - Verify each change with the smallest relevant test or smoke check. Run broader suites only when the change affects shared behavior or targeted checks leave a meaningful risk unverified. Keep test output concise.

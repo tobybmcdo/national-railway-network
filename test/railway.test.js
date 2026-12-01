@@ -37,6 +37,79 @@ test('custom station length stays fixed as it pivots and large stations build st
   assert.equal(world.stations[0].lanes,48);
 });
 
+test('construction stores endpoint elevations and enforces the four percent grade limit', async () => {
+  const {elevationProfile,offsetPoint} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const points = [world.city,offsetPoint(world.city,200,0)];
+  const rise = pathLength(points)*.04;
+  const baseline = {id:'grade',kind:'track',power:'none',track:'standard',lanes:1,points};
+  const track = {...baseline,...elevationProfile(points,0,rise)};
+  const steep = {...baseline,...elevationProfile(points,0,rise+.1)};
+  const station = {...track,kind:'station',name:'Slope',length:pathLength(points),platforms:1};
+  world.projects = [{id:'draft',items:[steep]}];
+  assert.throws(() => buildProject(world,'draft',{charge:false}),/grade cannot exceed 4%/);
+  world.projects[0].items = [station];
+  assert.throws(() => buildProject(world,'draft',{charge:false}),/Stations must be level/);
+  world.projects[0].items = [track];
+  buildProject(world,'draft',{charge:false});
+  assert.deepEqual(world.tracks,[track]);
+  assert.equal(track.grade,4);
+});
+
+test('elevation bands include their specified boundaries and underground tracks use the tunnel rate', async () => {
+  const {elevationProfile,offsetPoint} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const points = [world.city,offsetPoint(world.city,200,0)];
+  const track = feet => ({id:'track',kind:'track',power:'none',track:'standard',lanes:1,points,
+    ...elevationProfile(points,feet*.3048,feet*.3048)});
+  for (const [feet,type] of [[2.01,'elevated'],[2,'surface'],[0,'surface'],[-2,'surface'],
+    [-2.01,'cut-and-cover'],[-15,'cut-and-cover'],[-15.01,'tunnel'],[-45.99,'tunnel'],[-46,'deep-tunnel']]) {
+    assert.equal(track(feet).elevation,type,`${feet} ft`);
+  }
+  assert.equal(elevationProfile(points,-14.0208,-14.0208).elevation,'deep-tunnel');
+  for (const feet of [-15,-30,-46]) {
+    const item = track(feet);
+    const projectWorld = newWorld(world.city);
+    projectWorld.projects = [{id:'draft',items:[item]}];
+    assert.equal(buildProject(projectWorld,'draft'),1520000);
+    assert.equal(projectWorld.tracks[0].elevation,item.elevation);
+  }
+});
+
+test('vertical clearance uses the height at a crossing and checks station footprints', async () => {
+  const {elevationClearance,elevationProfile,offsetPoint,validateElevationClearance} = await import('../src/geometry.js');
+  const point = (x,y) => offsetPoint({lat:0,lon:0},x,y);
+  const item = (kind,points,start,end = start) => ({kind,lanes:1,platformSlots:[0],...elevationProfile(points,start,end),points});
+  const ramp = item('track',[point(-200,0),point(200,0)],0,8);
+  const cross = height => item('track',[point(0,-100),point(0,100)],height);
+  const check = (a,b) => validateElevationClearance([a,b],[a]);
+  assert.doesNotThrow(() => check(ramp,cross(4)));
+  assert.throws(() => check(ramp,cross(6)),/vertical clearance/);
+  assert.doesNotThrow(() => check(ramp,cross(4+elevationClearance)));
+  assert.throws(() => check(cross(4),cross(4)),/vertical clearance/);
+  const station = item('station',[point(0,0),point(0,200)],4);
+  assert.throws(() => check(station,item('track',[point(-3,50),point(-3,150)],4)),/vertical clearance/);
+  assert.throws(() => check(station,item('station',[point(0,195),point(0,395)],4)),/vertical clearance/);
+  assert.doesNotThrow(() => check(station,item('station',[point(0,200),point(0,400)],4)));
+  assert.doesNotThrow(() => check(station,item('station',[point(0,0),point(0,200)],4+elevationClearance)));
+  assert.doesNotThrow(() => check(station,item('track',[point(0,-100),point(0,0)],4)));
+});
+
+test('a ramp routes between station elevations without joining tracks at a different height', async () => {
+  const {elevationProfile,offsetPoint} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const point = x => offsetPoint(world.city,x,0);
+  const item = (id,kind,x1,x2,start,end = start) => {
+    const points = [point(x1),point(x2)];
+    return {id,kind,track:'standard',lanes:1,platforms:1,points,...elevationProfile(points,start,end)};
+  };
+  world.stations = [item('low','station',-200,0,0),item('high','station',200,400,6)];
+  world.tracks = [item('level','track',0,200,0)];
+  assert.equal(findRailPath(world,'low','high',{modelId:'diesel'}),null);
+  world.tracks = [item('ramp','track',0,200,0,6)];
+  assert.ok(findRailPath(world,'low','high',{modelId:'diesel'}));
+});
+
 test('stations replace sections of built track without breaking the connected lanes', async () => {
   const {closestTrackPosition,offsetPoint,parallelTrackPaths,stationOnTrack} = await import('../src/geometry.js');
   const world = newWorld(cities[0]);
@@ -72,12 +145,12 @@ test('stations replace sections of built track without breaking the connected la
 });
 
 test('station replacement connects the chosen lanes before the platform and preserves bypass tracks', async () => {
-  const {offsetPoint,parallelTrackPaths,stationOnTrack} = await import('../src/geometry.js');
+  const {elevationProfile,offsetPoint,parallelTrackPaths,stationOnTrack} = await import('../src/geometry.js');
   for (const [sourceLanes,stationLanes,sourceFirst,stationFirst] of [[4,2,1,0],[2,4,0,1]]) {
     const world = newWorld(cities[0]);
     const end = offsetPoint(world.city,1000,0);
     const track = {id:'main',kind:'track',track:'standard',trackType:'standard',lanes:sourceLanes,
-      power:'none',elevation:'surface',points:[world.city,end]};
+      power:'none',points:[world.city,end],...elevationProfile([world.city,end],0,0)};
     const layout = {lanes:stationLanes,platformSlots:[stationLanes/2],platformWidth:'wide',sourceFirst,stationFirst};
     const station = {...track,...layout,id:'station',kind:'station',name:'Station',platforms:1,
       ...stationOnTrack({track,fraction:.25},{track,fraction:.65},layout)};
@@ -171,6 +244,25 @@ test('a crossover joins the opposite lanes of compatible track sections', async 
   const route = findRailPath(world,endpoint(westLane[0]),endpoint(opposite.at(-1)),train);
   assert.deepEqual(route.segments.map(segment => segment.itemId),['west','crossover','east']);
   assert.equal(findRailPath(world,endpoint(westLane[0]),endpoint(eastLane.at(-1)),train),null);
+});
+
+test('a crossover placed inside existing track builds and connects the two lanes', async () => {
+  const {closestTrackPosition,crossoverOnTrack,offsetPoint,parallelTrackPaths} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const point = east => offsetPoint(world.city,east,0);
+  const track = {id:'main',kind:'track',track:'standard',trackType:'standard',lanes:2,
+    elevation:'surface',power:'none',points:[point(0),point(200)]};
+  const [first,second] = parallelTrackPaths(track);
+  const target = closestTrackPosition(point(100),[track],12,false,true);
+  assert.equal(target.track,track);
+  const crossover = {...crossoverOnTrack(target),id:'crossover'};
+  world.tracks.push(track);
+  world.projects.push({id:'draft',items:[crossover]});
+  buildProject(world,'draft',{charge:false});
+  const train = {modelId:'diesel'};
+  const route = findRailPath(world,endpoint(first[0]),endpoint(second.at(-1)),train);
+  assert.deepEqual(route.segments.map(segment => segment.itemId),['main','crossover','main']);
+  assert.ok(findRailPath(world,endpoint(first[0]),endpoint(first.at(-1)),train));
 });
 
 test('a station has at most one platform in each of its track gaps and outside edges', () => {

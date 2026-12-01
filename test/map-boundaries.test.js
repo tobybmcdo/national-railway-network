@@ -1,12 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mercator } from '../src/geometry.js';
-import { boundaryLabelAnchors } from '../src/map-boundaries.js';
+import { boundaryLabelAnchors, strokeBoundaryGroups } from '../src/map-boundaries.js';
 import countries from '../src/basemap/international-boundaries.js';
 import detail from '../src/basemap/us-boundaries-detail.js';
 
 const levels = ['overview','regional','local','detail'];
 const groupedPaths = groups => groups.flatMap(group => group[4]);
+
+test('close-zoom strokes retain border segments that cross the viewport', () => {
+  const original = globalThis.Path2D;
+  const commands = [];
+  globalThis.Path2D = class {
+    moveTo(x,y) { commands.push(['move',x,y]); }
+    lineTo(x,y) { commands.push(['line',x,y]); }
+  };
+  try {
+    const groups = [[-10000,0,10000,0,[[-10000,0,10000,0,10000,0]]]];
+    strokeBoundaryGroups({stroke() {}},groups,0,0,100,80,2);
+    assert.deepEqual(commands,[['move',-16,40],['line',50,40],['line',116,40]]);
+  } finally {
+    if (original === undefined) delete globalThis.Path2D;
+    else globalThis.Path2D = original;
+  }
+});
 
 test('border labels identify the correct sides of country, state and county borders', () => {
   const nearest = (groups,lat,lon) => {

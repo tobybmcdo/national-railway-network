@@ -1,6 +1,34 @@
 const earthRadius = 6371000;
 const radians = Math.PI / 180;
 export const trackSpacing = 4.5;
+export const elevationClearance = 15*.3048;
+export const maximumGrade = 4;
+const atGradeTolerance = 2*.3048;
+const cutAndCoverDepth = 15*.3048;
+const deepTunnelDepth = 14.0208; // 46 ft
+const elevationTolerance = 1e-6;
+export const elevationNames = {
+  surface:'At grade',elevated:'Elevated','cut-and-cover':'Cut and cover',tunnel:'Tunnel','deep-tunnel':'Deep tunnel',
+};
+
+export function elevationAt(item,fraction = 0) {
+  const start = item.elevationMeters ?? ({elevated:elevationClearance,tunnel:-elevationClearance}[item.elevation] ?? 0);
+  return start+((item.endElevationMeters ?? start)-start)*fraction;
+}
+
+export function elevationType(meters) {
+  if (meters <= -deepTunnelDepth) return 'deep-tunnel';
+  if (meters < -cutAndCoverDepth) return 'tunnel';
+  if (meters < -atGradeTolerance) return 'cut-and-cover';
+  return meters > atGradeTolerance ? 'elevated' : 'surface';
+}
+
+export function elevationProfile(points,elevationMeters,endElevationMeters) {
+  const length = stationDistances(points).at(-1);
+  const rise = endElevationMeters-elevationMeters;
+  return {elevationMeters,endElevationMeters,grade:rise === 0 ? 0 : 100*rise/length,
+    elevation:elevationType(elevationMeters+rise/2)};
+}
 export const minimumCurveRadius = 100;
 export const stationPlatformWidths = Object.freeze({normal:4.5,narrow:2.5,wide:7});
 const maximumStationTurn = Math.PI / 2;
@@ -34,7 +62,7 @@ export function stationGeometry(center, length, heading) {
   return [offsetPoint(center, -east, -north), offsetPoint(center, east, north)];
 }
 
-export function closestEndpoint(point, infrastructure, radius, lanes = 1) {
+export function closestEndpoint(point, infrastructure, radius, lanes = 1, preferredElevation) {
   let result = null;
   let nearest = radius;
   for (const item of infrastructure) {
@@ -59,7 +87,9 @@ export function closestEndpoint(point, infrastructure, radius, lanes = 1) {
         }
         separation = Math.min(separation,nearestGroup);
       }
-      if (separation <= nearest) {
+      const preferred = snap => Math.abs(elevationAt(snap.item,snap.atStart ? 0 : 1)-preferredElevation);
+      if (separation <= nearest && !(result && separation === nearest &&
+          preferred(result) < preferred({item,atStart:index === 0}))) {
         result = { point: end, inside, itemId: item.id, item, atStart: index === 0, firstLane };
         nearest = separation;
       }
@@ -175,15 +205,15 @@ export function closestInfrastructure(point,items,radius) {
   return result;
 }
 
-export function closestTrackPosition(point,tracks,radius,interiorOnly = false) {
+export function closestTrackPosition(point,tracks,radius,interiorOnly = false,individualLanes = false) {
   const {x,y} = mercator(point);
   let nearest = radius;
   let result;
-  for (const track of tracks) {
-    const distances = stationDistances(track.points);
+  for (const track of tracks) for (const [lane,path] of (individualLanes ? parallelTrackPaths(track) : [track.points]).entries()) {
+    const distances = stationDistances(path);
     const total = distances.at(-1);
     if (!total) continue;
-    for (const [index,{start,end}] of trackSegments(track.points).entries()) {
+    for (const [index,{start,end}] of trackSegments(path).entries()) {
       const dx = end.x-start.x;
       const dy = end.y-start.y;
       const t = Math.max(0,Math.min(1,((x-start.x)*dx+(y-start.y)*dy)/(dx*dx+dy*dy || 1)));
@@ -192,7 +222,8 @@ export function closestTrackPosition(point,tracks,radius,interiorOnly = false) {
       const offset = distances[index]+t*(distances[index+1]-distances[index]);
       if (interiorOnly && Math.min(offset,total-offset) < 2) continue;
       nearest = separation;
-      result = {track,fraction:offset/total,point:interpolatePoint(track.points[index],track.points[index+1],t)};
+      result = {track,fraction:offset/total,point:interpolatePoint(path[index],path[index+1],t),
+        ...(individualLanes ? {lane} : {})};
     }
   }
   return result;
@@ -204,7 +235,7 @@ function interpolatePoint(a,b,fraction) {
   return {lat:a.lat+(b.lat-a.lat)*fraction,lon:a.lon+(b.lon-a.lon)*fraction};
 }
 
-function sliceTrackPath(points,from,to) {
+export function sliceTrackPath(points,from,to) {
   const distances = stationDistances(points);
   const length = distances.at(-1);
   const start = from*length;
@@ -215,12 +246,36 @@ function sliceTrackPath(points,from,to) {
     const previous = distances[next-1];
     return interpolatePoint(points[next-1],points[next],(offset-previous)/(distances[next]-previous || 1));
   };
+  if (from === to) return [at(start)];
   return [at(start),...points.filter((point,index) => distances[index] > start && distances[index] < end),at(end)];
 }
 
+export function crossoverOnTrack({track,fraction,lane}) {
+  const length = stationDistances(track.points).at(-1);
+  const span = Math.min(40/length,1);
+  const from = Math.max(0,Math.min(1-span,fraction-span/2));
+  const to = Math.min(1,from+span);
+  const firstLane = Math.min(lane ?? Math.floor((track.lanes-2)/2),track.lanes-2);
+  const points = sliceTrackPath(track.points,from,to);
+  const [left,right] = parallelTrackPaths(track).slice(firstLane,firstLane+2);
+  const trackPaths = [left,right].map((path,index) => Array.from({length:17},(_,step) => {
+    const t = step/16;
+    const at = from+(to-from)*t;
+    const a = sliceTrackPath(path,at,at)[0];
+    const b = sliceTrackPath(index ? left : right,at,at)[0];
+    return interpolatePoint(a,b,t*t*(3-2*t));
+  }));
+  const {track:gauge,trackType,power} = track;
+  return {kind:'track',lanes:2,track:gauge,trackType,power,points,trackPaths,
+    ...elevationProfile(points,elevationAt(track,from),elevationAt(track,to)),
+    crossover:{itemId:track.id,from,to,firstLane}};
+}
+
 function trackSlice(track,from,to) {
+  const points = sliceTrackPath(track.points,from,to);
   return {
-    points:sliceTrackPath(track.points,from,to),
+    points,
+    ...(track.elevationMeters == null ? {} : elevationProfile(points,elevationAt(track,from),elevationAt(track,to))),
     trackPaths:parallelTrackPaths(track).map(path => sliceTrackPath(path,from,to)),
   };
 }
@@ -274,7 +329,8 @@ export function tracksWithStationReplacements(tracks,stations) {
       const from = previous?.to ?? 0;
       if (cut.from > from) fragments.push(replacementApproach(track,from,cut.from,previous,cut));
       for (const [lane,path] of cut.bypass) {
-        fragments.push({...track,id:`${cut.station.id}:bypass:${lane}`,lanes:1,points:path,trackPaths:[path]});
+        fragments.push({...track,id:`${cut.station.id}:bypass:${lane}`,lanes:1,points:path,trackPaths:[path],
+          ...(track.elevationMeters == null ? {} : elevationProfile(path,elevationAt(track,cut.from),elevationAt(track,cut.to)))});
       }
       previous = cut;
     }
@@ -350,6 +406,132 @@ export function overlapsTrackAtSameElevation(item,infrastructure) {
   return infrastructure.some(other => other.elevation === item.elevation &&
     parallelTrackPaths(other).some(path => trackSegments(path).some(segment =>
       segments.some(candidate => segmentsOverlap(candidate,segment)))));
+}
+
+function crossingFractions(a,b) {
+  const tolerance = 1e-7;
+  for (const axis of ['x','y']) {
+    if (Math.min(Math.max(a.start[axis],a.end[axis]),Math.max(b.start[axis],b.end[axis])) <
+        Math.max(Math.min(a.start[axis],a.end[axis]),Math.min(b.start[axis],b.end[axis]))-tolerance) return null;
+  }
+  const dx = a.end.x-a.start.x, dy = a.end.y-a.start.y;
+  const ex = b.end.x-b.start.x, ey = b.end.y-b.start.y;
+  const x = b.start.x-a.start.x, y = b.start.y-a.start.y;
+  const determinant = dx*ey-dy*ex;
+  if (Math.abs(determinant) > tolerance*Math.hypot(dx,dy)*Math.hypot(ex,ey)) {
+    const t = (x*ey-y*ex)/determinant, u = (x*dy-y*dx)/determinant;
+    if (t >= -tolerance && t <= 1+tolerance && u >= -tolerance && u <= 1+tolerance) return {pairs:[[t,u]],cross:true};
+    return null;
+  }
+  const length = dx*dx+dy*dy, otherLength = ex*ex+ey*ey;
+  if (!length || !otherLength || Math.abs(x*dy-y*dx) > tolerance*Math.sqrt(length)) return null;
+  const first = (x*dx+y*dy)/length, last = first+(ex*dx+ey*dy)/length;
+  const lo = Math.max(0,Math.min(first,last)), hi = Math.min(1,Math.max(first,last));
+  if (hi < lo-tolerance) return null;
+  return {pairs:[lo,hi].map(t => [t,((t*dx-x)*ex+(t*dy-y)*ey)/otherLength])};
+}
+
+function elevationSegments(path) {
+  const distances = stationDistances(path);
+  const length = distances.at(-1) || 1;
+  return trackSegments(path).map((segment,index) => ({...segment,from:distances[index]/length,to:distances[index+1]/length}));
+}
+
+function stationFootprint(item) {
+  const layout = {...item,platformSlots:item.platformSlots ?? [],platformWidth:item.platformWidth ?? 'normal'};
+  const {tracks,platforms} = stationCrossSection(layout);
+  const left = Math.min(tracks[0]-1,...platforms.map(({offset,width}) => offset-width/2));
+  const right = Math.max(tracks.at(-1)+1,...platforms.map(({offset,width}) => offset+width/2));
+  const [a,b] = pathsAtOffsets(item.points,[left,right]);
+  const ring = [...a,...b.toReversed(),a[0]];
+  return trackSegments(ring);
+}
+
+function insideFootprint({x,y},edges) {
+  let inside = false;
+  for (const {start:a,end:b} of edges) {
+    const dx = b.x-a.x, dy = b.y-a.y;
+    if (Math.abs(dx*(y-a.y)-dy*(x-a.x)) < 1e-6*Math.hypot(dx,dy) &&
+        x >= Math.min(a.x,b.x)-1e-6 && x <= Math.max(a.x,b.x)+1e-6 &&
+        y >= Math.min(a.y,b.y)-1e-6 && y <= Math.max(a.y,b.y)+1e-6) return false;
+    if ((a.y > y) !== (b.y > y) && x < a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y)) inside = !inside;
+  }
+  return inside;
+}
+
+function footprintsOverlap(a,b) {
+  const interior = t => t > 1e-7 && t < 1-1e-7;
+  return a.some(edge => b.some(other => {
+    const cross = crossingFractions(edge,other);
+    if (!cross) return false;
+    if (cross.cross) return cross.pairs.some(([t,u]) => interior(t) && interior(u));
+    // Collinear edges running in the same direction have their interiors on the same side.
+    return cross.pairs[1][0]-cross.pairs[0][0] > 1e-7 && cross.pairs[1][1] > cross.pairs[0][1];
+  })) || a.some(({start}) => insideFootprint(start,b)) || b.some(({start}) => insideFootprint(start,a));
+}
+
+const fractionAt = (segment,t) => segment.from+(segment.to-segment.from)*t;
+const atPathEnd = (segment,t) => (segment.first && Math.abs(t) < 1e-7) || (segment.last && Math.abs(t-1) < 1e-7);
+
+export function validateElevationClearance(items,changedItems) {
+  const shapes = new Map();
+  const shape = item => {
+    if (!shapes.has(item)) shapes.set(item,{
+      rails:parallelTrackPaths(item).flatMap(elevationSegments),
+      footprint:item.kind === 'station' ? stationFootprint(item) : null,
+    });
+    return shapes.get(item);
+  };
+  const tooClose = (low,high) => low < elevationClearance-elevationTolerance && high > -elevationClearance+elevationTolerance;
+  const fail = () => { throw new Error('Overlapping infrastructure needs 15 ft (4.572 m) of vertical clearance. Only tracks at the same elevation may cross.'); };
+  for (const item of changedItems) {
+    for (const other of items) {
+      if (item === other || (item.id != null && item.id === other.id) ||
+          (item.elevationMeters == null && other.elevationMeters == null)) continue;
+      const a = shape(item), b = shape(other);
+      if (a.footprint && b.footprint) {
+        if (!tooClose(elevationAt(item)-elevationAt(other),elevationAt(item)-elevationAt(other))) continue;
+        if (footprintsOverlap(a.footprint,b.footprint)) fail();
+        continue;
+      }
+      if (a.footprint || b.footprint) {
+        const [station,track] = a.footprint ? [item,other] : [other,item];
+        const [footprint,rails] = a.footprint ? [a.footprint,b.rails] : [b.footprint,a.rails];
+        if (station.trackReplacement && station.trackReplacement.itemId === track.id && Math.abs(elevationAt(track)-elevationAt(track,1)) < elevationTolerance &&
+            Math.abs(elevationAt(track)-elevationAt(station)) < elevationTolerance) continue;
+        for (const rail of rails) {
+          const cuts = [0,1];
+          for (const edge of footprint) {
+            const crossing = crossingFractions(rail,edge);
+            if (crossing) cuts.push(...crossing.pairs.map(([t]) => Math.max(0,Math.min(1,t))));
+          }
+          cuts.sort((x,y) => x-y);
+          const difference = t => elevationAt(track,fractionAt(rail,t))-elevationAt(station);
+          for (let i = 1; i < cuts.length; i++) {
+            const [from,to] = [cuts[i-1],cuts[i]];
+            if (to-from < 1e-7) continue;
+            const t = (from+to)/2;
+            const midpoint = {x:rail.start.x+(rail.end.x-rail.start.x)*t,y:rail.start.y+(rail.end.y-rail.start.y)*t};
+            if (insideFootprint(midpoint,footprint) && tooClose(Math.min(difference(from),difference(to)),Math.max(difference(from),difference(to)))) fail();
+          }
+        }
+        continue;
+      }
+      for (const left of a.rails) for (const right of b.rails) {
+        const crossing = crossingFractions(left,right);
+        if (!crossing) continue;
+        const differences = crossing.pairs.map(([t,u]) => elevationAt(item,fractionAt(left,t))-elevationAt(other,fractionAt(right,u)));
+        const sameLevel = differences.every(value => Math.abs(value) <= elevationTolerance);
+        if (!tooClose(Math.min(...differences),Math.max(...differences))) continue;
+          if (sameLevel && crossing.pairs.every(([t,u]) =>
+            (atPathEnd(left,t) || other.crossover?.itemId === item.id) &&
+            (atPathEnd(right,u) || item.crossover?.itemId === other.id)) &&
+            crossing.pairs.every(([t]) => Math.abs(t-crossing.pairs[0][0]) < 1e-7)) continue;
+        if (sameLevel && crossing.cross && crossing.pairs.every(([t,u]) => !atPathEnd(left,t) && !atPathEnd(right,u))) continue;
+        fail();
+      }
+    }
+  }
 }
 
 export function trackLaneMapping(snap, lanes, atStart, firstLane = snap.firstLane) {
@@ -557,7 +739,8 @@ export function tracksWithStationApproaches(tracks,stations) {
       const endpoints = trackPaths.map(path => approach.atStart ? path[0] : path.at(-1));
       const average = key => endpoints.reduce((sum,point) => sum+point[key],0)/endpoints.length;
       const points = moveTrackEnd(track.points,{lat:average('lat'),lon:average('lon')},approach.atStart);
-      const adjusted = {...track,points,trackPaths};
+      const adjusted = {...track,points,trackPaths,
+        ...(track.elevationMeters == null ? {} : elevationProfile(points,elevationAt(track),elevationAt(track,1)))};
       cache.set(track,adjusted);
       track = adjusted;
     }

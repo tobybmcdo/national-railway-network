@@ -1,4 +1,4 @@
-import { distance, parallelTrackPaths, stationOnTrack, stationPlatformWidths, trackCurvePercent, tracksWithStationApproaches, tracksWithStationReplacements } from './geometry.js';
+import { distance, elevationAt, elevationNames, elevationProfile, maximumGrade, parallelTrackPaths, sliceTrackPath, stationOnTrack, stationPlatformWidths, trackCurvePercent, tracksWithStationApproaches, tracksWithStationReplacements, validateElevationClearance } from './geometry.js';
 import { formatLength } from './units.js';
 export { distance };
 
@@ -141,7 +141,7 @@ export function pathLength(points) {
 
 export function projectCost(project) {
   return project.items.map(item => {
-    const elevation = { surface: 1, elevated: 2.2, tunnel: 4 }[item.elevation];
+    const elevation = { surface: 1, elevated: 2.2, 'cut-and-cover': 4, tunnel: 4, 'deep-tunnel': 4 }[item.elevation];
     const power = item.power === 'none' ? 0 : 500;
     const cost = item.kind === 'station'
       ? 900000 + item.length * (item.platforms * 3200 + item.lanes * (2200 + power)) * elevation
@@ -183,13 +183,36 @@ function platformAdjacent(station,lane) {
 }
 
 export function sameTrackCharacteristics(a,b) {
-  return a.track === b.track && (a.trackType ?? 'standard') === (b.trackType ?? 'standard') &&
-    (a.elevation ?? 'surface') === (b.elevation ?? 'surface');
+  return a.track === b.track && (a.trackType ?? 'standard') === (b.trackType ?? 'standard');
 }
 
 export function validateTrackConnections(items,changedItems) {
+  const effectiveItems = new Map([...items,...changedItems].map(item => [item.id,item]));
+  const changedIds = new Set(changedItems.map(item => item.id));
+  for (const item of effectiveItems.values()) {
+    if (!item.crossover) continue;
+    const {itemId,from,to,firstLane} = item.crossover;
+    const source = effectiveItems.get(itemId);
+    if (source && !changedIds.has(item.id) && !changedIds.has(itemId)) continue;
+    if (source?.kind !== 'track' || source.crossover || !sameTrackCharacteristics(item,source) ||
+        !(from >= 0 && from < to && to <= 1) || !Number.isInteger(firstLane) ||
+        firstLane < 0 || firstLane+1 >= source.lanes ||
+        Math.abs(elevationAt(item)-elevationAt(source,from)) > 1e-6 ||
+        Math.abs(elevationAt(item,1)-elevationAt(source,to)) > 1e-6 ||
+        item.trackPaths?.length !== 2 || item.trackPaths.some((path,index) => {
+          const rails = parallelTrackPaths(source);
+          return !path.length ||
+            endpoint(path[0]) !== endpoint(sliceTrackPath(rails[firstLane+index],from,from)[0]) ||
+            endpoint(path.at(-1)) !== endpoint(sliceTrackPath(rails[firstLane+1-index],to,to)[0]);
+        })) throw new Error('The source track changed. Place the crossover again.');
+  }
   const endpoints = item => new Set([item.points,...parallelTrackPaths(item)]
-    .flatMap(path => [endpoint(path[0]),endpoint(path.at(-1))]));
+    .flatMap(path => {
+      const first = path[0], last = path.at(-1);
+      const keys = [railEndpoint(item,first,0),railEndpoint(item,last,1)];
+      if (item.elevationMeters == null) keys.push(`legacy:${endpoint(first)}`,`legacy:${endpoint(last)}`);
+      return keys;
+    }));
   const changed = new Map();
   for (const item of changedItems) {
     for (const key of endpoints(item)) {
@@ -199,7 +222,8 @@ export function validateTrackConnections(items,changedItems) {
   }
   for (const item of items) {
     for (const key of endpoints(item)) {
-      if (changed.get(key)?.some(other => other.id !== item.id && !sameTrackCharacteristics(item,other))) {
+      if (changed.get(key)?.some(other => other.id !== item.id && (!sameTrackCharacteristics(item,other) ||
+          (item.elevationMeters == null && other.elevationMeters == null && elevationAt(item) !== elevationAt(other))))) {
         throw new Error('Connected track and stations must match in track type, gauge, and elevation.');
       }
     }
@@ -216,7 +240,7 @@ export function validateConstructionItem(item,units) {
     || !Number.isInteger(item.lanes) || item.lanes < 1 || item.lanes > maxLanes
     || !['standard', 'narrow'].includes(item.track)
     || (item.power !== 'overhead' && !Object.hasOwn(powerTypes,item.power))
-    || !['surface', 'elevated', 'tunnel'].includes(item.elevation)
+    || !Object.hasOwn(elevationNames,item.elevation)
     || !Array.isArray(item.points) || item.points.length < 2
     || item.points.some(point => !Number.isFinite(point.lat) || !Number.isFinite(point.lon)
       || Math.abs(point.lat) > 90 || Math.abs(point.lon) > 180)
@@ -232,6 +256,14 @@ export function validateConstructionItem(item,units) {
       || new Set(item.platformSlots).size !== item.platforms
       || item.platformSlots.some(slot => !Number.isInteger(slot) || slot < 0 || slot > item.lanes))))) {
     throw new Error(`Enter a station name, a length from ${stationLengthRange(units)}, and a valid platform count.`);
+  }
+  if (item.elevationMeters != null || item.endElevationMeters != null || item.grade != null) {
+    const {elevationMeters,endElevationMeters,grade} = item;
+    if (![elevationMeters,endElevationMeters,grade].every(Number.isFinite)) throw new Error('Enter a valid elevation.');
+    const profile = elevationProfile(item.points,elevationMeters,endElevationMeters);
+    if (item.kind === 'station' && elevationMeters !== endElevationMeters) throw new Error('Stations must be level.');
+    if (Math.abs(profile.grade) > maximumGrade+1e-8) throw new Error('Track grade cannot exceed 4%.');
+    if (Math.abs(profile.grade-grade) > 1e-8 || item.elevation !== profile.elevation) throw new Error('The stored elevation and grade must match the track geometry.');
   }
   if (custom && (!validStationLength(item.customLength) || item.length !== item.customLength ||
       Math.abs(pathLength(item.points)-item.length) > 1 ||
@@ -258,9 +290,16 @@ export function buildProject(world, projectId, {charge = true} = {}) {
   const adjusted = tracksWithStationApproaches(allTracks,stations);
   validateTrackReplacements(world.tracks,adjusted,stations);
   const finalTracks = tracksWithStationReplacements(adjusted,stations);
-  const newIds = new Set(tracks.map(track => track.id));
+  const previouslyBuilt = new Set(world.tracks);
+  const changedTracks = finalTracks.filter(track => !previouslyBuilt.has(track));
+  for (const track of changedTracks) {
+    if (track.grade != null && Math.abs(track.grade) > maximumGrade+1e-8) {
+      throw new Error('Track grade cannot exceed 4% after connecting the station approaches.');
+    }
+  }
+  validateElevationClearance([...finalTracks,...world.stations,...stations],[...changedTracks,...stations]);
   validateTrackConnections([...finalTracks,...world.stations,...stations],
-    [...finalTracks.filter(track => newIds.has(track.id)),...stations]);
+    [...changedTracks,...stations]);
   world.tracks = finalTracks;
   world.stations.push(...stations.map(station => {
     if (!station.trackApproaches && !station.trackReplacement) return station;
@@ -289,7 +328,8 @@ function validateTrackReplacements(builtTracks,adjusted,stations) {
           sourceFirst+connected > track.lanes || !Number.isInteger(stationFirst) || stationFirst < 0 ||
           stationFirst+connected > station.lanes)) ||
         track.track !== station.track || track.trackType !== station.trackType ||
-        track.elevation !== station.elevation) {
+        Math.abs(elevationAt(track,from)-elevationAt(station)) > 1e-6 ||
+        Math.abs(elevationAt(track,to)-elevationAt(station)) > 1e-6) {
       throw new Error('This station no longer matches the existing track.');
     }
     const previous = ranges.get(itemId) ?? [];
@@ -381,17 +421,33 @@ export function endpoint(point) {
   return `${point.lat.toFixed(6)},${point.lon.toFixed(6)}`;
 }
 
+function railEndpoint(item,point,fraction) {
+  const elevation = Math.round(elevationAt(item,fraction)*1e6);
+  return elevation ? `${endpoint(point)},${elevation}` : endpoint(point);
+}
+
 export function findRailPath(world, origin, destination, unit) {
   const model = trainModel(unit);
   if (!model) throw new Error('Unknown train model.');
   const items = [...world.tracks, ...world.stations].filter(item => compatible(item,model));
   // Older saves can contain centerline-only connections.
   return findPath(items,origin,destination,parallelTrackPaths) ??
-    findPath(items.filter(item => !item.laneConnection),origin,destination,item => [item.points],true);
+    findPath(items.filter(item => !item.laneConnection && !item.crossover),origin,destination,item => [item.points],true);
 }
 
 function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
   const graph = new Map();
+  const crossoverCuts = new Map();
+  for (const {crossover} of items) {
+    if (!crossover) continue;
+    const {itemId,firstLane,from,to} = crossover;
+    for (const lane of [firstLane,firstLane+1]) {
+      const key = `${itemId}:${lane}`;
+      if (!crossoverCuts.has(key)) crossoverCuts.set(key,new Set([0,1]));
+      crossoverCuts.get(key).add(from);
+      crossoverCuts.get(key).add(to);
+    }
+  }
   function addEdge(from, to, points, item, adjacent = false) {
     const edges = graph.get(from) ?? [];
     edges.push({ to, points, itemId: item.id, length: pathLength(points), platformAdjacent:adjacent });
@@ -402,8 +458,8 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
     for (const [lane,points] of pathsFor(item).entries()) {
       const first = points[0];
       const last = points.at(-1);
-      const start = endpoint(first);
-      const end = endpoint(last);
+      const start = railEndpoint(item,first,0);
+      const end = railEndpoint(item,last,1);
       if (item.kind === 'station') {
         const {before,after} = stationPathHalves(points);
         const midpoint = item.id === origin || item.id === destination ? item.id : `${item.id}:lane:${lane}`;
@@ -413,8 +469,16 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
         addEdge(midpoint, end, after, item,adjacent);
         addEdge(end, midpoint, after.toReversed(), item,adjacent);
       } else {
-        addEdge(start, end, points, item);
-        addEdge(end, start, points.toReversed(), item);
+        const cuts = crossoverCuts.get(`${item.id}:${lane}`);
+        const fractions = cuts ? [...cuts].sort((a,b) => a-b) : [0,1];
+        for (let index = 1; index < fractions.length; index++) {
+          const from = fractions[index-1], to = fractions[index];
+          const section = cuts ? sliceTrackPath(points,from,to) : points;
+          const a = railEndpoint(item,section[0],from);
+          const b = railEndpoint(item,section.at(-1),to);
+          addEdge(a,b,section,item);
+          addEdge(b,a,section.toReversed(),item);
+        }
       }
     }
   }
@@ -451,7 +515,7 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
 }
 
 const stationPaths = new WeakMap();
-function stationPathHalves(points) {
+export function stationPathHalves(points) {
   let halves = stationPaths.get(points);
   if (halves) return halves;
   let remaining = pathLength(points) / 2;

@@ -55,8 +55,8 @@ small,.secondary{color:var(--muted)}
 .map-credit a{color:inherit}
 .map-legend{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));gap:.35rem .75rem}
 .map-legend small{display:flex;align-items:center;gap:.4rem}
-.map-boundaries{border:0;margin:0;padding:0;min-width:0}
-.map-boundaries legend{padding:0;margin-bottom:.45rem;font-weight:600}
+.map-layer-group{border:0;margin:0;padding:0;min-width:0}
+.map-layer-group legend{padding:0;margin-bottom:.45rem;font-weight:600}
 .map-swatch{width:.8em;height:.8em;flex:none}
 #viewport{position:relative;isolation:isolate;overflow:hidden}
 .map{display:block;width:100%;height:100%;background:#172a2b;touch-action:none;cursor:grab}
@@ -129,6 +129,8 @@ label.field{display:grid;gap:.2rem}
 .game .tool.compact-fields .fields .dropdown-field{display:grid;grid-template-columns:1.5rem minmax(0,6rem) 1.5rem}
 .game .tool[aria-label="Trains"].compact-fields .fields .integer-field{grid-template-columns:1.5rem max-content 1.5rem}
 .game .tool.compact-fields .fields .dropdown-field > label > span{grid-column:1/-1;max-width:100%}
+.build-elevation-stack{grid-column:-2/-1}
+.elevation-classification{display:block;font-size:.65rem}
 .route-color-field{grid-column:1/-1;min-width:0;margin:0;padding:0;border:0}
 .route-color-field legend{padding:0;margin-bottom:.3rem}
 .tool[aria-label="Routes"]{--route-symbol-size:3.75rem}

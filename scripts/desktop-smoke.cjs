@@ -227,7 +227,9 @@ app.whenReady().then(async () => {
       const {unproject} = createProjection(camera.center,1,360,120);
       const track = (x,end,y,power,elevation) => ({kind:'track',lanes:1,track:'standard',power,elevation,
         points:[unproject({x,y}),unproject({x:end,y})]});
-      const tracks = [track(35,160,35,'third rail','elevated'),track(30,140,80,'high-voltage','tunnel'),
+      const elevated = track(35,160,35,'third rail','elevated');
+      elevated.points[1] = unproject({x:160,y:60});
+      const tracks = [elevated,track(30,140,80,'high-voltage','tunnel'),
         track(140,330,80,'low-voltage','tunnel')];
       const ctx = canvas.getContext('2d');
       const strokes = [];
@@ -235,17 +237,29 @@ app.whenReady().then(async () => {
       const stroke = ctx.stroke;
       const fillText = ctx.fillText;
       ctx.stroke = function (path) {
-        strokes.push([this.strokeStyle,this.getLineDash()]);
+        strokes.push([this.strokeStyle,this.getLineDash(),this.lineCap]);
         return stroke.call(this,path);
       };
       ctx.fillText = function (...args) {
-        labels.push(args[0]);
+        const {a,b} = this.getTransform();
+        labels.push({text:args[0],font:this.font,slope:b/a});
         return fillText.apply(this,args);
       };
       drawMap(canvas,camera,{tracks,stations:[],layers:{cities:false,terrain:false}});
-      return strokes.some(([color,dash]) => color === '#c1a0ef' && dash.join() === '5,4') &&
-        strokes.some(([color]) => color === '#9aaab5') &&
-        labels.includes('Elevated · 3R') && labels.includes('HV ↔ LV');
+      drawMap(canvas,{...camera,zoom:.5},{tracks,stations:[],layers:{cities:false,terrain:false}});
+      drawMap(canvas,{...camera,zoom:.05},{tracks,stations:[],layers:{cities:false,terrain:false}});
+      const backings = strokes.filter(([color]) => color === '#18212b');
+      const angledLabel = labels.some(({text,font,slope}) => text === 'Elevated · 3R' &&
+        font === '8px system-ui' && Math.abs(slope-.2) < .001);
+      const jointLabel = labels.some(({text}) => text === 'HV ↔ LV');
+      labels.length = 0;
+      const tunnelStyles = strokes.filter(([color,dash,cap]) => color === '#beb0d3' && dash.join() === '5,4' && cap === 'butt').length === 2 &&
+        strokes.some(([color,dash,cap]) => color === '#beb0d3' && cap === 'butt' &&
+          dash[0] === 1.75 && Math.abs(dash[1]-1.4) < .001) &&
+        backings.length === 9 && backings.every(([,dash]) => dash.length === 0) &&
+        strokes.some(([color]) => color === '#9aaab5');
+      drawMap(canvas,camera,{tracks,stations:[],layers:{cities:false,terrain:false,trackLabels:false}});
+      return tunnelStyles && angledLabel && jointLabel && !labels.some(({text}) => text === 'Elevated · 3R' || text === 'HV ↔ LV');
     } finally { canvas.remove(); }
   })()`),'Track rendering distinguishes elevation and electrification independently');
   const corridorCoverage = await run(`(async () => {
@@ -1112,23 +1126,31 @@ app.whenReady().then(async () => {
   await click('Track',tool('Build'));
   await mapClick(303,300);
   await mapClick(572,300);
-  assert.match(await run("document.querySelector('#notice').textContent"),/Tracks overlap at the same elevation/);
+  assert.match(await run("document.querySelector('#notice').textContent"),/15 ft.*vertical clearance/);
+  await run("document.querySelector('.placement button').click()");
   await constructionShortcut();
   assert.match(await run("document.querySelector('#notice').textContent"),/change undone/);
   await constructionShortcut(true);
   assert.match(await run("document.querySelector('#notice').textContent"),/change redone/);
-  await constructionShortcut();
   await field('Parallel tracks','2',tool('Build'));
   await mapClick(360,400);
   await mapClick(420,400);
   await mapClick(500,400);
   await mapClick(570,400);
   await run("document.querySelector('[aria-label=\"Add crossover\"]').click()");
-  await mapClick(420,400);
-  await mapClick(500,400);
+  await mapMove(390,400);
+  assert.ok(await run(`(() => {
+    const canvas = document.querySelector('.map');
+    const dpi = canvas.width/canvas.clientWidth;
+    const pixels = canvas.getContext('2d').getImageData(
+      Math.floor(382*dpi),Math.floor(394*dpi),Math.ceil(16*dpi),Math.ceil(12*dpi)).data;
+    return pixels.some((red,index) => index % 4 === 0 && red > 200 &&
+      pixels[index+1] > 160 && pixels[index+2] < 145);
+  })()`),'Hovering over double track shows the crossover preview');
+  await mapClick(390,400);
   assert.match(await run("document.querySelector('#notice').textContent"),/Added to/);
   await run("document.querySelector('section[aria-label=Build] [aria-label=\"Delete\"]').click()");
-  await mapClick(460,400);
+  await mapClick(390,400);
   assert.match(await run("document.querySelector('#notice').textContent"),/Removed from the draft/);
   for (let index = 0; index < 4; index++) await constructionShortcut();
   await click('Track',tool('Build'));
@@ -1541,18 +1563,26 @@ app.whenReady().then(async () => {
   await run("document.querySelector('section[aria-label=Map] input').click()");
   await run("[...document.querySelectorAll('section[aria-label=Map] label')].find(label => label.textContent.trim() === 'Terrain relief').querySelector('input').click()");
   await toggleLayer('Land-use colors');
+  assert.ok(await run(`(() => {
+    const section = [...document.querySelectorAll('section[aria-label=Map] fieldset')]
+      .find(group => group.querySelector('legend').textContent === 'Track');
+    return [...section.querySelectorAll('label')].some(label =>
+      label.textContent === 'Electrification and elevation labels' && label.querySelector('input').checked);
+  })()`));
+  await toggleLayer('Electrification and elevation labels');
+  await toggleLayer('Electrification and elevation labels');
+  assert.ok(await run("!!document.querySelector('.statusbar .track-key:not([hidden])')"));
+  await toggleLayer('Track key');
+  assert.ok(await run("document.querySelector('.track-key').hidden"));
+  await field('Track key position','map',tool('Map'));
+  await toggleLayer('Track key');
+  assert.ok(await run("!!document.querySelector('#viewport > .track-key-box:not([hidden])')"));
   await click('Map','.toolbar');
   await click('Routes','.toolbar');
   await click('Settings','.toolbar');
   const settingSwitch = (label,operation) => run(`[...document.querySelectorAll('section[aria-label=Settings] label')]
     .find(item => item.textContent === ${JSON.stringify(label)}).querySelector('[role=switch]').${operation}`);
   const financesEnabled = () => settingSwitch('Finances','checked');
-  assert.ok(await run("!!document.querySelector('.statusbar .track-key:not([hidden])')"));
-  await settingSwitch('Track key','click()');
-  assert.ok(await run("document.querySelector('.track-key').hidden"));
-  await field('Track key position','map',tool('Settings'));
-  await settingSwitch('Track key','click()');
-  assert.ok(await run("!!document.querySelector('#viewport > .track-key-box:not([hidden])')"));
   const toggleFinances = () => settingSwitch('Finances','click()');
   const unitsSwitch = operation => run(`document.querySelector('[aria-label="Use imperial units"]').${operation}`);
   const unitMode = () => run(`[...document.querySelectorAll('.units-toggle span')]
