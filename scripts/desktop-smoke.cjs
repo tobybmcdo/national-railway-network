@@ -56,6 +56,13 @@ app.whenReady().then(async () => {
     const canvas = document.createElement('canvas');
     canvas.style.cssText = 'position:fixed;left:-1000px;width:360px;height:260px';
     document.body.append(canvas);
+    const offsets = [];
+    const ctx = canvas.getContext('2d');
+    const drawImage = ctx.drawImage;
+    ctx.drawImage = function (image,x,y) {
+      offsets.push(x);
+      return drawImage.call(this,image,x,y);
+    };
     const world = {tracks:[],stations:[],layers:{
       terrain:false,roads:false,buildings:false,water:false,green:false,landUse:false,cities:false,
     }};
@@ -82,14 +89,18 @@ app.whenReady().then(async () => {
       canvas.style.width = '400px';
       drawMap(canvas,camera,world);
       counts.push(paints);
-      return counts;
+      for (const [delta,dragging] of [[.001,true],[.1,true],[.101,true],[.101,false]]) {
+        drawMap(canvas,{...camera,center:{...center,lon:center.lon+delta}},world,{dragging});
+        counts.push(paints);
+      }
+      return {counts,subpixelDrag:offsets.some(x => !Number.isInteger(x))};
     } finally {
       OffscreenCanvas.prototype.getContext = getContext;
       canvas.remove();
     }
   })()`);
-  assert.deepEqual(backgroundPaints,[2,4,6,8],
-    'Train frames reuse the basemap and labels, layers and viewport changes redraw both');
+  assert.deepEqual(backgroundPaints,{counts:[2,4,6,8,8,10,10,12],subpixelDrag:true},
+    'Small drag movements reuse the padded basemap and labels at fractional offsets');
   const pathRebuilds = await run(`(async () => {
     const {drawMap} = await import('./map.js');
     const {offsetPoint,trackSectionGeometry} = await import('./geometry.js');
@@ -205,6 +216,38 @@ app.whenReady().then(async () => {
   assert.deepEqual(trackPixels.cityOverTrack,[185,205,218,255],'The city marker draws above a track');
   assert.equal(trackPixels.dots[0][3],0,'Unselected track ends have no marker');
   assert.ok(Math.abs(trackPixels.dots[1][3]-128) <= 1,'The selected endpoint has a translucent marker');
+  assert.ok(await run(`(async () => {
+    const {drawMap} = await import('./map.js');
+    const {createProjection} = await import('./geometry.js');
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed;left:-1000px;width:360px;height:120px';
+    document.body.append(canvas);
+    try {
+      const camera = {center:{lat:0,lon:0},zoom:1};
+      const {unproject} = createProjection(camera.center,1,360,120);
+      const track = (x,end,y,power,elevation) => ({kind:'track',lanes:1,track:'standard',power,elevation,
+        points:[unproject({x,y}),unproject({x:end,y})]});
+      const tracks = [track(35,160,35,'third rail','elevated'),track(30,140,80,'high-voltage','tunnel'),
+        track(140,330,80,'low-voltage','tunnel')];
+      const ctx = canvas.getContext('2d');
+      const strokes = [];
+      const labels = [];
+      const stroke = ctx.stroke;
+      const fillText = ctx.fillText;
+      ctx.stroke = function (path) {
+        strokes.push([this.strokeStyle,this.getLineDash()]);
+        return stroke.call(this,path);
+      };
+      ctx.fillText = function (...args) {
+        labels.push(args[0]);
+        return fillText.apply(this,args);
+      };
+      drawMap(canvas,camera,{tracks,stations:[],layers:{cities:false,terrain:false}});
+      return strokes.some(([color,dash]) => color === '#c1a0ef' && dash.join() === '5,4') &&
+        strokes.some(([color]) => color === '#9aaab5') &&
+        labels.includes('Elevated · 3R') && labels.includes('HV ↔ LV');
+    } finally { canvas.remove(); }
+  })()`),'Track rendering distinguishes elevation and electrification independently');
   const corridorCoverage = await run(`(async () => {
     const {drawBasemap} = await import('./basemap.js');
     const {geographic,mercator} = await import('./geometry.js');
@@ -282,6 +325,7 @@ app.whenReady().then(async () => {
     await mapPointer(x,y,'mouseMoved');
     await run('new Promise(requestAnimationFrame)');
   };
+  const waitForZoom = () => waitFor('.map:not(.zooming)');
 
   await waitFor('.slots');
   assert.ok(await run(`(async () => {
@@ -361,6 +405,40 @@ app.whenReady().then(async () => {
     await web.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:0,y:100});
     assert.equal(await backgroundOf(topButton),'rgba(0, 0, 0, 0)');
   } finally { web.debugger.detach(); }
+  const trainWidth = () => run("document.querySelector('section[aria-label=Trains]').getBoundingClientRect().width");
+  await click('Trains','.toolbar');
+  assert.equal(await trainWidth(),420);
+  await click('Custom',tool('Trains'));
+  assert.equal(await trainWidth(),680);
+  assert.ok(await run(`(() => {
+    const engine = document.querySelector('.train-engine-select');
+    const label = engine.querySelector('selectedcontent');
+    return engine.getBoundingClientRect().width === 192 &&
+      label.textContent === 'Diesel Commuter' && label.scrollWidth <= label.clientWidth;
+  })()`),'The wider engine dropdown fits the full selected name');
+  assert.ok(await run(`(() => {
+    const [engine,car] = document.querySelectorAll('.train-consist .train-car');
+    return engine.querySelector('strong').textContent === 'Car 1' &&
+      engine.getBoundingClientRect().top === car.getBoundingClientRect().top &&
+      engine.getBoundingClientRect().right < car.getBoundingClientRect().left;
+  })()`),'The engine is Car 1 and trailing car selectors sit beside it');
+  assert.ok(await run(`(() => {
+    const cars = document.querySelectorAll('.train-consist .entry');
+    return cars.length === 2 && [...cars].every(car => car.querySelector('button[aria-label^="Remove car"]').disabled);
+  })()`),'Custom trains start with two cars behind the engine and cannot remove either');
+  await field('Number of cars','4',tool('Trains'));
+  assert.equal(await trainWidth(),860);
+  await field('Number of cars','17',tool('Trains'));
+  assert.ok(await run(`(() => {
+    const panel = document.querySelector('section[aria-label=Trains]');
+    const content = panel.querySelector('.content');
+    const cars = panel.querySelectorAll('.train-consist .train-car');
+    return cars.length === 17 && panel.offsetWidth >= 1200 &&
+      content.scrollWidth <= content.clientWidth && content.scrollHeight <= content.clientHeight;
+  })()`),'The expanded creator fits the engine and all 16 cars at once');
+  await click('Catalog',tool('Trains'));
+  assert.equal(await trainWidth(),420);
+  await click('Trains','.toolbar');
   await click('Build','.toolbar');
   const closeBuild = '[aria-label="Close Build"]';
   assert.equal(await backgroundOf(closeBuild),'rgba(0, 0, 0, 0)');
@@ -394,7 +472,7 @@ app.whenReady().then(async () => {
   assert.ok(await run(`(() => {
     const content = document.querySelector('section[aria-label=Build] .content');
     const [project,modes] = content.children;
-    const [track,station,crossover,remove,advanced] = modes.children;
+    const [track,station,edit,crossover,remove,advanced] = modes.children;
     const square = button => button.offsetWidth === button.offsetHeight;
     const row = modes.getBoundingClientRect();
     const leftGap = track.getBoundingClientRect().left - row.left;
@@ -404,10 +482,10 @@ app.whenReady().then(async () => {
     const fixedSpacing = controls.slice(1).every((control,index) =>
       Math.abs(control.left-controls[index].right-gap) < .1);
     return project.textContent.startsWith('Project') && track.textContent === 'Track' &&
-      station.textContent === 'Station' && crossover.getAttribute('aria-label') === 'Add crossover' &&
+      station.textContent === 'Station' && edit.textContent === 'Edit' && crossover.getAttribute('aria-label') === 'Add crossover' &&
       remove.getAttribute('aria-label') === 'Delete' && advanced.textContent === 'ADVANCED' &&
       square(crossover) && square(remove) &&
-      [track,station,remove].every(button => button.offsetHeight === crossover.offsetHeight) &&
+      [track,station,edit,remove].every(button => button.offsetHeight === crossover.offsetHeight) &&
       leftGap > 0 && Math.abs(leftGap-rightGap) < 1 && fixedSpacing &&
       advanced.getBoundingClientRect().left > remove.getBoundingClientRect().right;
   })()`),'Build orders the project selector, modes, and compact Advanced toggle');
@@ -419,7 +497,7 @@ app.whenReady().then(async () => {
     const control = document.querySelector('[aria-label="Next Electrification option"]').parentElement;
     const select = control.querySelector('select');
     const caption = control.querySelector('span');
-    const [previous,next] = control.querySelectorAll('button');
+    const [previous,next] = control.querySelectorAll(':scope > button');
     const rect = node => node.getBoundingClientRect();
     const aligned = rect(caption).right <= rect(previous).left && rect(previous).right <= rect(select).left &&
       rect(select).right <= rect(next).left && rect(caption).top < rect(select).bottom;
@@ -442,7 +520,19 @@ app.whenReady().then(async () => {
     select.options[1].disabled = true;
     select.options[2].disabled = true;
     next.click();
-    const advanced = select.value === 'third rail' && !next.disabled && select.title === 'Third Rail';
+    const tooltip = document.querySelector('.dropdown-tooltip');
+    select.dispatchEvent(new PointerEvent('pointerenter',{clientX:120,clientY:140}));
+    const delayed = tooltip.hidden;
+    select.dispatchEvent(new PointerEvent('pointermove',{clientX:130,clientY:150}));
+    await new Promise(resolve => setTimeout(resolve,2050));
+    const tooltipPosition = tooltip.getBoundingClientRect();
+    select.dispatchEvent(new PointerEvent('pointermove',{clientX:140,clientY:160}));
+    const styledTooltip = delayed && !tooltip.hidden && tooltip.textContent === 'Third Rail' &&
+      getComputedStyle(tooltip).borderRadius === '6px' &&
+      tooltipPosition.left === 142 && tooltipPosition.top === 166 &&
+      tooltip.getBoundingClientRect().left === 152 && tooltip.getBoundingClientRect().top === 176;
+    select.dispatchEvent(new PointerEvent('pointerleave'));
+    const advanced = select.value === 'third rail' && !next.disabled && styledTooltip && tooltip.hidden;
     next.click();
     const wrapsForward = select.value === 'none';
     previous.click();
@@ -500,6 +590,15 @@ app.whenReady().then(async () => {
   const projectsBefore = await toolBox('Projects');
   assert.equal(buildBefore.width,350,'Build opens at the narrower default width');
   assert.equal(projectsBefore.width,350,'Projects opens at the narrower default width');
+  assert.deepEqual(await run(`(() => {
+    const panel = document.querySelector('section[aria-label=Build]');
+    const {width,height} = panel.style;
+    panel.style.width = panel.style.height = '100px';
+    const style = getComputedStyle(panel);
+    const size = [panel.offsetWidth,panel.offsetHeight,style.borderTopWidth];
+    Object.assign(panel.style,{width,height});
+    return size;
+  })()`),[340,240,'0px'],'Tool windows enforce their minimum size and have no border');
   assert.ok(buildBefore.left-projectsBefore.right >= 8, 'Opening a tool leaves room between tools');
   web.debugger.attach('1.3');
   try {
@@ -515,12 +614,17 @@ app.whenReady().then(async () => {
     .map(animation => animation.finished))`);
   const projectsAfter = await toolBox('Projects');
   assert.equal(buildBefore.left-projectsAfter.right,8,'The dropped tool leaves a small gap beside the other tool');
-  assert.ok(projectsAfter.width < projectsBefore.width,'The dropped tool reshapes to fit');
+  assert.ok(projectsAfter.width >= 300,'Dropping Projects preserves its hard minimum width');
   assert.deepEqual(await toolBox('Build'),buildBefore,'Dropping leaves the other tool in place');
   await click('×',tool('Projects'));
   await click('×',tool('Build'));
+  const toolMinimums = {Trains:[360,280],Stations:[340,260],Routes:[340,300],Map:[290,220],Settings:[290,240]};
   for (const name of ['Trains','Stations','Routes','Map','Settings']) {
     await click(name,'.toolbar');
+    assert.deepEqual(await run(`(() => {
+      const style = getComputedStyle(document.querySelector(${JSON.stringify(tool(name))}));
+      return [parseFloat(style.minWidth),parseFloat(style.minHeight)];
+    })()`),toolMinimums[name],name + ' uses its own minimum size');
     if (name === 'Trains') {
       assert.ok(await run(`(() => {
         const content = document.querySelector('section[aria-label=Trains] .content');
@@ -543,6 +647,13 @@ app.whenReady().then(async () => {
     const {left,top,width,height} = canvas.getBoundingClientRect();
     const getContext = OffscreenCanvas.prototype.getContext;
     let paints = 0;
+    const ctx = canvas.getContext('2d');
+    const drawImage = ctx.drawImage;
+    const scales = [];
+    ctx.drawImage = function (...args) {
+      if (args.length === 5 && args[0] instanceof OffscreenCanvas) scales.push(args[3]/args[0].width);
+      return drawImage.apply(this,args);
+    };
     OffscreenCanvas.prototype.getContext = function (...args) {
       paints++;
       return getContext.apply(this,args);
@@ -554,12 +665,17 @@ app.whenReady().then(async () => {
         }));
       }
       await new Promise(requestAnimationFrame);
-      return paints;
+      const firstFrame = {paints,scales:scales.length};
+      for (let frame = 0; frame < 24 && paints < 2; frame++) await new Promise(requestAnimationFrame);
+      return {firstFrame,frames:new Set(scales).size,paints};
     } finally {
       OffscreenCanvas.prototype.getContext = getContext;
+      ctx.drawImage = drawImage;
     }
   })()`);
-  assert.equal(wheelPaints,2,'Wheel events in the same animation frame share one redraw of each cached map layer');
+  assert.deepEqual(wheelPaints.firstFrame,{paints:0,scales:2},
+    'Wheel events start zooming on the next frame using the cached basemap and labels');
+  assert.ok(wheelPaints.frames > 1 && wheelPaints.paints >= 2,JSON.stringify(wheelPaints));
   await click('City','.map-controls');
   assert.equal(await hasOverview('#viewport canvas'), false, 'City button opens the local construction view');
   await click('U.S.','.map-controls');
@@ -628,8 +744,8 @@ app.whenReady().then(async () => {
     return styles;
   })()`);
   assert.deepEqual(borderStyles['#8b9aa8'],{width:1.05,dash:[]});
-  assert.deepEqual(borderStyles['#537488'],{width:1,dash:[5,3]});
-  assert.deepEqual(borderStyles['#718299'],{width:.95,dash:[.1,3]});
+  assert.deepEqual(borderStyles['#7894a8'],{width:1.9,dash:[]});
+  assert.deepEqual(borderStyles['#8ea5b7'],{width:2.1,dash:[1,4]});
   const nationalPixels = () => run(`(() => {
     const canvas = document.querySelector('#viewport canvas');
     const pixels = canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
@@ -637,7 +753,7 @@ app.whenReady().then(async () => {
     let lakes = 0;
     for (let i = 0; i < pixels.length; i += 4) {
       if (pixels[i] === 18 && pixels[i+1] === 61 && pixels[i+2] === 84 && pixels[i+3] === 255) lakes++;
-      if (pixels[i] > 65 && pixels[i] <= 83 && pixels[i+1] > 97 && pixels[i+1] <= 116 && pixels[i+2] > 115 && pixels[i+2] <= 136) borders++;
+      if (pixels[i] === 147 && pixels[i+1] === 183 && pixels[i+2] === 204 && pixels[i+3] === 255) borders++;
     }
     return {borders,lakes};
   })()`);
@@ -684,6 +800,7 @@ app.whenReady().then(async () => {
   const cityWater = await waterDraws();
   await run("document.querySelector('[aria-label=\"Close Map\"]').click()");
   await click('+','.map-controls');
+  await waitForZoom();
   await waitForTileReads();
   const mapPixels = () => run(`(() => {
     const canvas = document.querySelector('#viewport canvas');
@@ -699,20 +816,21 @@ app.whenReady().then(async () => {
     return {hash,buildings,outskirtsRoads};
   })()`);
   for (let attempt = 0; attempt < 100; attempt++) {
-    const {buildings,outskirtsRoads} = await mapPixels();
-    if (buildings && outskirtsRoads) break;
+    if ((await mapPixels()).outskirtsRoads) break;
     await new Promise(resolve => setTimeout(resolve,30));
   }
-  assert.ok((await mapPixels()).buildings, 'Building footprints render without network access');
+  assert.equal((await mapPixels()).buildings,0,'Buildings stay hidden at the wider street zoom');
   assert.ok((await mapPixels()).outskirtsRoads, 'Main roads render well beyond the downtown extract while offline');
   assert.equal(await run("!!document.querySelector('.statusbar .map-credit')"),false);
   await click('Map','.toolbar');
   await waitForTileReads();
   const streetWater = await waterDraws();
   await click('+','.map-controls');
+  await waitForZoom();
   await waitForTileReads();
   const closeWater = await waterDraws();
   await click('−','.map-controls');
+  await waitForZoom();
   await waitForTileReads();
   assert.ok(cityWater.includes('body') && !cityWater.includes('stream'),
     'City view draws water bodies without creek centerlines');
@@ -732,18 +850,30 @@ app.whenReady().then(async () => {
   for (const layer of ['schools','commercial','hospitals']) {
     assert.ok(restoredLandUse[layer] > 0,layer + ' return when the land-use layer is restored');
   }
-  for (const name of ['Roads','Buildings','Terrain relief','Water','Parks and woodland']) {
+  for (const name of ['Roads','Terrain relief','Water','Parks and woodland']) {
     const before = await mapPixels();
     await toggleLayer(name);
     const hidden = await mapPixels();
     assert.notEqual(hidden.hash,before.hash,`${name} toggle changes the rendered map`);
-    if (name === 'Buildings') assert.equal(hidden.buildings,0);
     await toggleLayer(name);
     const restored = await mapPixels();
     assert.notEqual(restored.hash,hidden.hash,`${name} toggle restores the rendered layer`);
-    if (name === 'Buildings') assert.ok(restored.buildings > 0);
     if (name === 'Roads') assert.ok(restored.outskirtsRoads > 0);
   }
+  for (let step = 0; step < 2; step++) await click('+','.map-controls');
+  await waitForZoom();
+  await waitForTileReads();
+  assert.equal((await mapPixels()).buildings,0,'Building rectangles are omitted at neighborhood zoom');
+  for (let step = 0; step < 2; step++) await click('+','.map-controls');
+  await waitForZoom();
+  await waitForTileReads();
+  assert.ok((await mapPixels()).buildings > 0,'Actual building footprints appear at close zoom');
+  await toggleLayer('Buildings');
+  assert.equal((await mapPixels()).buildings,0,'The Buildings toggle hides close-up footprints');
+  await toggleLayer('Buildings');
+  assert.ok((await mapPixels()).buildings > 0);
+  for (let step = 0; step < 4; step++) await click('−','.map-controls');
+  await waitForZoom();
   await toggleLayer('County borders');
   await toggleLayer('County borders');
   await toggleLayer('ZIP Code areas');
@@ -783,9 +913,9 @@ app.whenReady().then(async () => {
   assert.ok(geography.labels.some(name => ['Falls Church','Hyattsville','Bladensburg'].includes(name)),
     'Smaller cities and towns render at street zoom');
   assert.ok(geography.labels.some(name => /^\d{5}$/.test(name)),'ZIP Code area numbers render at street zoom');
-  assert.ok(geography.withoutStates.includes('#718299') && geography.withoutStates.includes('#8b7967'),
+  assert.ok(geography.withoutStates.includes('#8ea5b7') && geography.withoutStates.includes('#8b7967'),
     'County and ZIP Code outlines render independently of the state layer');
-  assert.ok(!geography.withoutStates.includes('#537488') && geography.withStates.includes('#537488'));
+  assert.ok(!geography.withoutStates.includes('#7894a8') && geography.withStates.includes('#7894a8'));
   await run("document.querySelector('[aria-label=\"Close Map\"]').click()");
   await click('City','.map-controls');
   await click('Build','.toolbar');
@@ -810,7 +940,15 @@ app.whenReady().then(async () => {
     .map(button => button.getAttribute('aria-label'))`),['Left of track 1','Right of track 2']);
   await field('Platform preset','oxo',tool('Build'));
   await field('Parallel tracks','1',tool('Build'));
-  await field('Platform preset','xo',tool('Build'));
+  assert.ok(await run(`(() => {
+    const preset = [...document.querySelectorAll('section[aria-label=Build] label')]
+      .find(label => label.firstElementChild?.textContent === 'Platform preset').querySelector('select');
+    const layout = document.querySelector('.platform-layout');
+    if (preset.getClientRects().length) return false;
+    layout.querySelector('[aria-label="Left of track 1"]').click();
+    layout.querySelector('[aria-label="Right of track 1"]').click();
+    return layout.querySelector('[aria-pressed=true]').getAttribute('aria-label') === 'Left of track 1';
+  })()`),'Single-track stations hide presets and still support manual platform placement');
   await field('Parallel tracks','2',tool('Build'));
   assert.deepEqual(await run(`(() => {
     const layout = document.querySelector('.platform-layout');
@@ -891,7 +1029,7 @@ app.whenReady().then(async () => {
     assert.ok(await run(`
       !document.querySelector('.track-readout').hidden &&
       !document.querySelector('.track-readout').classList.contains('too-tight') &&
-      /^[\\d,]+ ft$/.test(document.querySelector('.track-readout').textContent)
+      /^[\\d,]+ ft · Platform tracks: 40 mph$/.test(document.querySelector('.track-readout').textContent)
     `),'The station preview shows the measured length beside the pointer');
     await mapClick(end,300);
     await waitFor('.placement:not([hidden]):not(:has(button))');
@@ -1093,10 +1231,10 @@ app.whenReady().then(async () => {
     const drawImage = ctx.drawImage;
     const project = document.querySelector('section[aria-label=Build] select');
     const otherProject = project.value;
-    const originalProject = project.options[1].value;
+    const originalProject = [...project.options].find(option => option.value && option.value !== 'none' && option.value !== otherProject).value;
     const strokes = [];
     ctx.stroke = function (...args) {
-      if (this.strokeStyle === '#ffffff') strokes.push(this.globalAlpha);
+      if (this.strokeStyle === '#c4ced5') strokes.push(this.globalAlpha);
       return stroke.apply(this,args);
     };
     ctx.drawImage = function (...args) {
@@ -1108,7 +1246,7 @@ app.whenReady().then(async () => {
         strokes.length = 0;
         project.value = id;
         project.dispatchEvent(new Event('change'));
-        return [...strokes];
+        return [...new Set(strokes)];
       });
     } finally {
       ctx.stroke = stroke;
@@ -1163,19 +1301,36 @@ app.whenReady().then(async () => {
         input.closest('.integer-field').getBoundingClientRect().left,
     };
   })()`);
-  assert.deepEqual(carCounter,{values:[2,3,13,16,6,2],dimensions:counterDimensions,besideName:true});
+  assert.deepEqual(carCounter.values,[2,3,13,16,6,2]);
+  assert.ok(carCounter.besideName);
+  const [[trainInputWidth,trainInputHeight],...trainSteppers] = carCounter.dimensions;
+  const [[buildInputWidth,buildInputHeight],...buildSteppers] = counterDimensions;
+  assert.ok(trainInputWidth < buildInputWidth,'Only the Trains tool uses the narrower number box');
+  assert.equal(trainInputHeight,buildInputHeight);
+  assert.deepEqual(trainSteppers,buildSteppers);
+  await field('Cars','4',tool('Trains'));
   await click('Add',tool('Trains')+' .entry');
   await click('Custom',tool('Trains'));
   await field('Engine','hybrid-commuter',tool('Trains'));
+  await field('Trainset name (optional)','Harbor Commuter',tool('Trains'));
   await field('Class','business',tool('Trains'));
   await click('Add car',tool('Trains'));
-  await field('Car 2','cafe',tool('Trains'));
+  await field('Car 3','cafe',tool('Trains'));
+  await field('Number of cars','4',tool('Trains'));
+  assert.equal(await run("document.querySelectorAll('section[aria-label=Trains] .entry').length"),3);
+  await field('Number of cars','3',tool('Trains'));
+  assert.equal(await run("document.querySelectorAll('section[aria-label=Trains] .entry').length"),2);
   await click('Add to fleet',tool('Trains'));
   await click('Fleet',tool('Trains'));
-  assert.match(await run("document.querySelector('section[aria-label=Trains]').textContent"),/Custom Hybrid Commuter.*Single Decker · Business, Cafe/);
+  assert.match(await run("document.querySelector('section[aria-label=Trains]').textContent"),/Harbor Commuter.*Single Decker · Business, Cafe/);
   await click('Catalog',tool('Trains'));
   await click('Routes','.toolbar');
   await click('Create route',tool('Routes'));
+  await field('Route name','Future Line',tool('Routes'));
+  await click('Save route',tool('Routes'));
+  assert.match(await run("document.querySelector('section[aria-label=Routes] .entry').textContent"),/Future Line.*0 stops/);
+  await click('Manage',tool('Routes'));
+  await click('Identity',tool('Routes'));
   const branchGroupOptions = () => run(`(() => {
     const group = document.querySelector('.route-group-select');
     return {options:[...group.options].map(option => option.text),selected:group.selectedOptions[0].text};
@@ -1187,8 +1342,10 @@ app.whenReady().then(async () => {
   assert.ok(await run(`[...document.querySelectorAll('section[aria-label=Routes] select, section[aria-label=Routes] input[type=text]')]
     .every(control => {
       const style = getComputedStyle(control);
-      return parseFloat(style.paddingTop) < 4 && style.borderRadius === '6px';
-    })`),'Route dropdowns and text boxes use compact rounded styling');
+      return parseFloat(style.paddingTop) < 4 && style.borderRadius === '4px' && style.width === '96px';
+    })`),'Route dropdowns and text boxes share a compact width and corner radius');
+  assert.equal(await run(`getComputedStyle(document.querySelector('.route-group-select option:checked'),
+    '::checkmark').display`),'none','Dropdown menus hide the checkmark beside the selected option');
   await field('Branch group','create',tool('Routes'));
   await field('Branch group name','North Corridor',tool('Routes'));
   assert.ok(await toolFits('Routes'),'The route editor fits with the new group name field');
@@ -1196,7 +1353,8 @@ app.whenReady().then(async () => {
     const grid = document.querySelector('.route-palette');
     const swatches = [...grid.querySelectorAll('.route-swatch')];
     const custom = grid.querySelector('.route-custom-color');
-    const picker = grid.querySelector('input[type=color]');
+    const editor = document.querySelector('.route-color-picker');
+    const picker = editor.querySelector('.route-color-hex');
     const icon = custom.querySelector('svg');
     const center = element => {
       const {x,y,width,height} = element.getBoundingClientRect();
@@ -1204,31 +1362,109 @@ app.whenReady().then(async () => {
     };
     const centeredBlackIcon = getComputedStyle(icon).fill === 'rgb(0, 0, 0)' &&
       center(icon).every((coordinate,index) => Math.abs(coordinate-center(custom)[index]) < 1);
-    const rows = [...new Set([...swatches,custom].map(button => button.getBoundingClientRect().top))];
+    const tops = [...swatches,custom].map(button => button.getBoundingClientRect().top);
+    const rowSizes = [...new Set(tops)].map(top => tops.filter(value => value === top).length);
     const white = swatches.find(button => button.getAttribute('aria-label') === 'White (#FFFFFF)');
     const whitePaint = getComputedStyle(white).backgroundColor;
+    const preview = document.querySelector('.route-symbol-preview');
+    const initialPreview = preview.toDataURL();
     white.click();
-    const presetSelected = white.getAttribute('aria-pressed') === 'true' && picker.value === '#ffffff';
-    let pickerOpened = false;
-    picker.showPicker = () => { pickerOpened = true; };
+    const presetSelected = white.getAttribute('aria-pressed') === 'true';
+    const presetPreview = preview.toDataURL();
     custom.click();
+    const pickerOpened = !editor.hidden && picker.value === '#FFFFFF';
+    picker.value = 'invalid';
+    picker.dispatchEvent(new Event('input'));
+    const ok = [...editor.querySelectorAll('button')].find(button => button.textContent === 'OK');
+    const invalidDisabled = ok.disabled;
     picker.value = '#123456';
     picker.dispatchEvent(new Event('input'));
     return {
-      rowSizes:rows.map(top => [...swatches,custom].filter(button => button.getBoundingClientRect().top === top).length),
+      rowSizes,
       distinctColors:new Set(swatches.map(button => getComputedStyle(button).backgroundColor)).size,
       customAtEnd:grid.lastElementChild.contains(custom),
       whitePaint,presetSelected,pickerOpened,centeredBlackIcon,
-      customSelected:custom.getAttribute('aria-pressed') === 'true' && white.getAttribute('aria-pressed') === 'false',
+      confirmedOnly:initialPreview !== presetPreview && presetPreview === preview.toDataURL() &&
+        white.getAttribute('aria-pressed') === 'true',
+      invalidDisabled,
     };
   })()`);
   assert.deepEqual(palette,{
     rowSizes:[8,8,8,8],distinctColors:31,customAtEnd:true,whitePaint:'rgb(255, 255, 255)',
-    presetSelected:true,pickerOpened:true,centeredBlackIcon:true,customSelected:true,
+    presetSelected:true,pickerOpened:true,centeredBlackIcon:true,confirmedOnly:true,invalidDisabled:true,
   });
+  const routeColorsStorageKey = JSON.stringify(`route-colors:${(await store.load(1)).id}`);
+  assert.ok(await run(`(() => {
+    const editor = document.querySelector('.route-color-picker');
+    const preview = document.querySelector('.route-symbol-preview');
+    const previous = preview.toDataURL();
+    [...editor.querySelectorAll('button')].find(button => button.textContent === 'OK').click();
+    if (!editor.hidden || preview.toDataURL() === previous) return false;
+    const section = document.querySelector('details.route-custom-colors');
+    const swatch = section.querySelector('button[aria-label="Custom color #123456"]');
+    if (section.hidden || !section.open || swatch?.getAttribute('aria-pressed') !== 'true') return false;
+    const summary = section.querySelector('summary');
+    summary.click();
+    if (section.open) return false;
+    summary.click();
+    const key = ${routeColorsStorageKey};
+    return section.open && swatch.getClientRects().length > 0 &&
+      JSON.parse(localStorage.getItem(key)).includes('#123456');
+  })()`),'A confirmed custom color appears before saving the route and can be collapsed');
+  const customDelete = await run(`(() => {
+    const editor = document.querySelector('.route-color-picker');
+    const picker = editor.querySelector('.route-color-hex');
+    document.querySelector('.route-custom-color').click();
+    picker.value = '#654321';
+    picker.dispatchEvent(new Event('input'));
+    [...editor.querySelectorAll('button')].find(button => button.textContent === 'OK').click();
+    const swatch = document.querySelector('[aria-label="Custom color #654321"]');
+    const key = ${routeColorsStorageKey};
+    const openMenu = () => swatch.dispatchEvent(new MouseEvent('contextmenu',{
+      bubbles:true,cancelable:true,button:2,clientX:120,clientY:140,
+    }));
+    openMenu();
+    const menu = document.querySelector('.route-color-menu');
+    const remove = menu.querySelector('button');
+    const {left,top} = menu.getBoundingClientRect();
+    const opened = {hidden:menu.hidden,intact:swatch.isConnected && JSON.parse(localStorage.getItem(key)).includes('#654321'),
+      left,top,text:remove.textContent,color:getComputedStyle(remove).color};
+    remove.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    const cancelled = menu.hidden && swatch.isConnected;
+    openMenu();
+    remove.click();
+    const stored = JSON.parse(localStorage.getItem(key));
+    document.querySelector('[aria-label="Custom color #123456"]').click();
+    return {opened,cancelled,deleted:menu.hidden && !swatch.isConnected && !stored.includes('#654321') && stored.includes('#123456')};
+  })()`);
+  assert.deepEqual(customDelete,{
+    opened:{hidden:false,intact:true,left:132,top:156,text:'Delete',color:'rgb(255, 146, 155)'},
+    cancelled:true,deleted:true,
+  },'Right-click opens a menu and only clicking Delete removes the swatch');
   await field('Route name','Main Line',tool('Routes'));
-  await field('Symbol text','A',tool('Routes'));
-  await field('Symbol shape','Diamond',tool('Routes'));
+  assert.ok(await run(`(() => {
+    const header = document.querySelector('.route-editor-heading');
+    return header.querySelector('h3').textContent === 'Main Line' &&
+      header.querySelector('canvas').clientWidth === document.querySelector('.route-symbol-preview').clientWidth;
+  })()`),'The route heading updates with the draft name and matches the preview size');
+  const readPreview = () => run("document.querySelector('.route-symbol-preview').toDataURL()");
+  const blankPreview = await readPreview();
+  await field('Symbol text (optional)','A',tool('Routes'));
+  const letterPreview = await readPreview();
+  assert.notEqual(letterPreview,blankPreview);
+  assert.deepEqual(await run(`(() => {
+    const buttons = [...document.querySelectorAll('.route-symbol-options button')];
+    buttons.find(button => button.dataset.shape === 'Diamond').click();
+    return buttons.map(button => [button.getAttribute('aria-label'),button.getAttribute('aria-pressed')]);
+  })()`),[['Circle','false'],['Hollow Circle','false'],['Square','false'],['Rounded Square','false'],['Diamond','true']]);
+  assert.notEqual(await readPreview(),letterPreview);
+  const whiteTextPreview = await readPreview();
+  assert.deepEqual(await run(`(() => {
+    const choices = [...document.querySelectorAll('.route-text-color-options button')];
+    choices.find(button => button.dataset.textColor === 'black').click();
+    return choices.map(button => button.getAttribute('aria-pressed'));
+  })()`),['false','true']);
+  assert.notEqual(await readPreview(),whiteTextPreview);
   await click('Stops',tool('Routes'));
   for (const name of ['West Station',localStationName]) {
     const id = await run(`[...document.querySelectorAll('select option')].find(e => e.textContent === ${JSON.stringify(name)}).value`);
@@ -1236,10 +1472,55 @@ app.whenReady().then(async () => {
     await click('Add',tool('Routes'));
   }
   await click('Service',tool('Routes'));
-  const train = await run("[...document.querySelectorAll('section[aria-label=Routes] option')].find(e => e.textContent.includes('diesel')).value");
-  await field('Trainset',train,tool('Routes'));
+  const serviceHeadings = () => run(`[...document.querySelectorAll('.route-service-table thead th')]
+    .map(cell => cell.querySelector('.route-demand-heading > span')?.textContent ?? cell.textContent)`);
+  assert.deepEqual(await serviceHeadings(),
+    ['Demand','Interval (min)','Cars per train']);
+  assert.ok(await run("!!document.querySelector('.route-demand-heading > .info-button')"));
+  assert.deepEqual(await run("[...document.querySelectorAll('.route-demand-name')].map(cell => cell.textContent)"),
+    ['Peak','Moderate','Low','Minimal']);
+  await click('i',tool('Routes'));
+  assert.ok(await run(`(() => {
+    const help = document.querySelector('.route-demand-help');
+    const bars = [...help.querySelectorAll('.route-demand-chart > span')];
+    const colors = new Set(bars.map(bar => getComputedStyle(bar).backgroundColor));
+    const heights = new Set(bars.map(bar => bar.getBoundingClientRect().height));
+    return !help.hidden && help.textContent.includes('06:30–09:30') && help.textContent.includes('21:30–00:30') &&
+      colors.size === 4 && heights.size === 4 && bars.reduce((sum,bar) => sum+Number(bar.style.flexGrow),0) === 1440;
+  })()`),'Demand info shows four levels across the full day in a color-coded chart');
+  await click('i',tool('Routes'));
+  assert.ok(await run(`(() => {
+    const picker = document.querySelector('.route-train-type');
+    const types = [...picker.options].map(option => option.value);
+    const group = picker.querySelector('optgroup');
+    return types.includes('diesel') && !types.includes('maglev') && group === picker.lastElementChild &&
+      group.label === 'Custom' && group.querySelector('option').value.startsWith('custom:');
+  })()`),'Purchased catalog types appear above the separate Custom group');
+  await click('Fleet',tool('Trains'));
+  await click('Buy trains',tool('Routes'));
+  await click('Add',tool('Trains')+' .entry:nth-child(6)');
+  await field('Train type','maglev',tool('Routes'));
+  assert.ok(await run(`(() => {
+    const cars = document.querySelector('[aria-label="Peak cars per train"]');
+    const [,plus] = cars.closest('.integer-field').querySelectorAll('button');
+    plus.click();
+    return cars.step === '2' && cars.valueAsNumber === 6;
+  })()`),'Purchased Maglev allows adding cars in pairs');
+  const customType = await run("[...document.querySelector('.route-train-type').options].find(option => option.value.startsWith('custom:')).value");
+  await field('Train type',customType,tool('Routes'));
   await click('Save route',tool('Routes'));
   assert.match(await run("document.querySelector('#notice').textContent"), /Route saved/);
+  assert.ok(await run(`(async () => {
+    await new Promise(requestAnimationFrame);
+    const identity = document.querySelector('.route-list-identity');
+    const symbol = identity.querySelector('canvas');
+    const name = identity.querySelector('strong');
+    const pixels = symbol.getContext('2d').getImageData(0,0,symbol.width,symbol.height).data;
+    const painted = pixels.some((value,index) => index % 4 === 3 && value > 0);
+    return painted && symbol.clientWidth === 60 && symbol.width === Math.round(symbol.clientWidth*devicePixelRatio) &&
+      symbol.getAttribute('aria-label') === 'Route symbol A' && name.textContent === 'Main Line' &&
+      symbol.getBoundingClientRect().right < name.getBoundingClientRect().left;
+  })()`),'The route list shows a high-DPI symbol beside the name');
   await click('Create route',tool('Routes'));
   assert.deepEqual(await branchGroupOptions(),{
     options:['No branch group','Create branch group','North Corridor'],selected:'No branch group',
@@ -1252,8 +1533,7 @@ app.whenReady().then(async () => {
     swatch.click();
     return section.previousElementSibling.classList.contains('route-palette') &&
       section.querySelector('small').textContent === 'Custom colors' &&
-      swatch.getAttribute('aria-pressed') === 'true' &&
-      document.querySelector('.route-custom-slot input').value === '#123456';
+      swatch.getAttribute('aria-pressed') === 'true';
   })()`),'The new route can reuse the saved custom swatch beneath the presets');
   assert.ok(await toolFits('Routes'),'The palette with saved colors fits without scrolling');
   await click('All routes',tool('Routes'));
@@ -1261,10 +1541,18 @@ app.whenReady().then(async () => {
   await run("document.querySelector('section[aria-label=Map] input').click()");
   await run("[...document.querySelectorAll('section[aria-label=Map] label')].find(label => label.textContent.trim() === 'Terrain relief').querySelector('input').click()");
   await toggleLayer('Land-use colors');
+  await click('Map','.toolbar');
+  await click('Routes','.toolbar');
   await click('Settings','.toolbar');
   const settingSwitch = (label,operation) => run(`[...document.querySelectorAll('section[aria-label=Settings] label')]
     .find(item => item.textContent === ${JSON.stringify(label)}).querySelector('[role=switch]').${operation}`);
   const financesEnabled = () => settingSwitch('Finances','checked');
+  assert.ok(await run("!!document.querySelector('.statusbar .track-key:not([hidden])')"));
+  await settingSwitch('Track key','click()');
+  assert.ok(await run("document.querySelector('.track-key').hidden"));
+  await field('Track key position','map',tool('Settings'));
+  await settingSwitch('Track key','click()');
+  assert.ok(await run("!!document.querySelector('#viewport > .track-key-box:not([hidden])')"));
   const toggleFinances = () => settingSwitch('Finances','click()');
   const unitsSwitch = operation => run(`document.querySelector('[aria-label="Use imperial units"]').${operation}`);
   const unitMode = () => run(`[...document.querySelectorAll('.units-toggle span')]
@@ -1284,9 +1572,18 @@ app.whenReady().then(async () => {
   assert.equal(await financesEnabled(),false);
   await toggleFinances();
   assert.equal(await financesEnabled(),true);
+  assert.ok(await run(`(() => {
+    const panel = document.querySelector('section[aria-label=Trains]');
+    const action = panel.querySelector('.train-catalog-action');
+    const tab = panel.querySelector('.tabs button');
+    return action.textContent === 'Buy' && action.offsetHeight === tab.offsetHeight;
+  })()`),'Finances changes Add to Buy and preserves the tab button sizing');
+  await click('Buy',tool('Trains')+' .entry');
   await toggleFinances();
   assert.equal(await financesEnabled(),false);
+  assert.equal(await run("document.querySelector('.train-catalog-action').textContent"),'Add');
   await toggleFinances();
+  await field('Train assignment','trains',tool('Settings'));
   await click('Create autosave now',tool('Settings'));
   await waitFor('section[aria-label=Settings] .entry');
   assert.deepEqual(await run(`[...document.querySelectorAll('section[aria-label=Settings] .content > .map-credit:last-child a')]
@@ -1310,6 +1607,32 @@ app.whenReady().then(async () => {
   await click('Stations','.toolbar');
   await click('Routes','.toolbar');
   assert.match(await run("document.querySelector('section[aria-label=Routes]').textContent"),/Main Line/);
+  await click('Manage',tool('Routes'));
+  for (const tab of ['Identity','Stops','Service']) {
+    await click(tab,tool('Routes'));
+    assert.deepEqual(await run(`(() => {
+      const header = document.querySelector('.route-editor-heading');
+      return [header.querySelector('h3').textContent,header.querySelector('canvas').clientWidth];
+    })()`),['Main Line',60],tab + ' shows the route name and full-size symbol');
+  }
+  assert.deepEqual(await serviceHeadings(),
+    ['Demand','Trains in operation','Cars per train']);
+  assert.ok(await run(`(() => {
+    const type = document.querySelector('.route-train-type');
+    return type.value.startsWith('custom:') && [...type.options].filter(option => option.value === 'maglev').length === 1 &&
+      document.querySelectorAll('.route-service-table select').length === 0;
+  })()`),'The route chooses one fleet type regardless of how many matching trainsets are owned');
+  const serviceCounter = await run(`(() => {
+    const trains = document.querySelector('[aria-label="Peak train count"]');
+    const [minus,plus] = trains.closest('.integer-field').querySelectorAll('button');
+    plus.click();
+    plus.click();
+    minus.click();
+    plus.click();
+    return {width:trains.offsetWidth,height:trains.offsetHeight,value:trains.valueAsNumber};
+  })()`);
+  assert.deepEqual(serviceCounter,{width:trainInputWidth,height:trainInputHeight,value:3});
+  await click('Save route',tool('Routes'));
   assert.equal((await store.load(1)).routes.length,0,'The reload checkpoint leaves the manual save intact');
   await click('Home','.toolbar');
   await waitFor('.slots');
@@ -1320,16 +1643,25 @@ app.whenReady().then(async () => {
   assert.deepEqual(saved.stations.map(station => station.platformWidth),['wide','wide']);
   assert.deepEqual(saved.stations.map(station => station.name),['West Station',localStationName]);
   assert.equal(saved.tracks.length,1);
-  assert.deepEqual(saved.fleet.map(unit => unit.modelId),['diesel','custom']);
+  assert.deepEqual(saved.fleet.map(unit => unit.modelId),['diesel','custom','maglev','diesel']);
   assert.equal(saved.fleet[1].engine,'hybrid-commuter');
   assert.deepEqual(saved.fleet[1].consist,[{type:'single',seating:'business'},{type:'cafe',seating:null}]);
-  assert.equal(saved.budget,250000000,'Construction and fleet changes leave the stored balance alone');
+  assert.equal(saved.fleet[1].name,'Harbor Commuter');
+  assert.equal(saved.budget,246400000,'Only the catalog purchase made with Finances enabled charges the balance');
   assert.equal(saved.financesEnabled,true);
   assert.equal(saved.units,'metric');
+  assert.equal(saved.serviceAssignmentMode,'trains');
+  assert.equal(saved.trackKeyPlacement,'map');
+  assert.equal(saved.trackKeyVisible,true);
   assert.equal(saved.routes[0].name,'Main Line');
   assert.equal(saved.routes[0].shape,'Diamond');
+  assert.equal(saved.routes[0].textColor,'black');
   assert.equal(saved.routes[0].color,'#123456');
   assert.equal(saved.routes[0].group,'North Corridor');
+  assert.equal(saved.routes[0].demandServices.peak.cars,undefined);
+  assert.equal(saved.routes[0].demandServices.peak.trainCount,3);
+  assert.equal(saved.routes[0].trainType,customType);
+  assert.equal(saved.routes[0].demandServices.peak.unitId,undefined);
   assert.deepEqual(saved.colors,['#123456']);
   assert.equal(saved.layers.tracks,false);
   assert.equal(saved.layers.terrain,false);
@@ -1337,6 +1669,112 @@ app.whenReady().then(async () => {
   assert.equal(saved.layers.counties,true);
   assert.equal(saved.layers.zips,true);
   assert.equal((await store.load(1,'auto')).id,saved.id);
+  const {newWorld} = await import('../src/railway.js');
+  const {offsetPoint} = await import('../src/geometry.js');
+  const infillWorld = newWorld(saved.city,'Infill station test');
+  infillWorld.tracks.push({id:'existing-track',kind:'track',track:'standard',trackType:'standard',
+    lanes:4,power:'third rail',elevation:'surface',
+    points:[offsetPoint(saved.city,-500,0),offsetPoint(saved.city,500,0)]});
+  await store.save(2,infillWorld);
+  await click('Settings','.home');
+  await click('Back','.launch');
+  await waitFor('.slots');
+  await click('Save 2Infill station test','.slots');
+  await waitFor('#viewport');
+  const center = await run(`(() => {
+    const canvas = document.querySelector('.map');
+    const x = canvas.clientWidth/2;
+    const y = canvas.clientHeight/2;
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new WheelEvent('wheel',{deltaY:-1500,clientX:rect.left+x,clientY:rect.top+y,cancelable:true}));
+    return {x,y};
+  })()`);
+  await waitForZoom();
+  await waitForTileReads();
+  await click('Build','.toolbar');
+  await click('Station',tool('Build'));
+  await field('Parallel tracks','2',tool('Build'));
+  await mapClick(center.x-30,center.y+4);
+  assert.match(await run("document.querySelector('#notice').textContent"),/Choose a project in progress/);
+  assert.ok(await run(`(() => {
+    const notice = document.querySelector('#notice');
+    const frames = notice.getAnimations()[0]?.effect.getKeyframes();
+    return frames?.[0].transform === 'scale(1.18)' && frames.at(-1).opacity === '0';
+  })()`),'Placement notices start large and fade after shrinking');
+  await field('Project','',tool('Build'));
+  await mapClick(center.x-30,center.y+4);
+  assert.match(await run("document.querySelector('.placement').textContent"),/station end on the same track/);
+  await mapMove(center.x+30,center.y-4);
+  assert.ok(await run("!document.querySelector('.track-readout').hidden"));
+  await mapClick(center.x+30,center.y-4);
+  await field('Existing track group','2',tool('Build'));
+  await click('Place station',tool('Build'));
+  await click('Projects','.toolbar');
+  await waitFor('section[aria-label=Projects] .entry');
+  await click('Details',tool('Projects'));
+  await click('Build project',tool('Projects'));
+  assert.ok(await run(`(() => {
+    const project = [...document.querySelectorAll('section[aria-label=Build] select')][0];
+    return project.value === 'none' && project.options.length === 2;
+  })()`),'A built project disappears from the station project selector');
+  await click('Projects','.toolbar');
+  await click('Stations','.toolbar');
+  await click('Custom station',tool('Stations'));
+  await field('Station length (ft)','1000',tool('Stations'));
+  await field('Curve','45',tool('Stations'));
+  await field('Parallel tracks','48',tool('Stations'));
+  assert.ok(await run(`(() => {
+    const panel = document.querySelector('section[aria-label=Stations]');
+    const curve = [...panel.querySelectorAll('label')].find(label => label.firstElementChild?.textContent === 'Curve');
+    const layout = panel.querySelector('.platform-layout');
+    return !curve.querySelector('select').getClientRects().length &&
+      layout.querySelectorAll('button').length === 49 && layout.scrollWidth <= layout.clientWidth;
+  })()`),'The expanded station creator shows all 49 platform positions for 48 straight tracks');
+  await field('Station name','Grand Terminal',tool('Stations'));
+  await mapClick(115,center.y+120);
+  assert.match(await run("document.querySelector('.placement').textContent"),/Move the pointer to aim/);
+  await mapMove(175,center.y+120);
+  const customStationReadout = () => run(`(() => {
+    const readout = document.querySelector('.track-readout');
+    return readout.hidden ? null : readout.textContent;
+  })()`);
+  assert.equal(await customStationReadout(),'1,000 ft · Platform tracks: 40 mph');
+  await mapMove(155,center.y+165);
+  assert.equal(await customStationReadout(),'1,000 ft · Platform tracks: 40 mph');
+  await mapClick(155,center.y+165);
+  await click('Projects','.toolbar');
+  await waitFor('section[aria-label=Projects] .entry');
+  await click('Details',tool('Projects'));
+  await click('Build project',tool('Projects'));
+  await click('Stations','.toolbar');
+  await click('Projects','.toolbar');
+  await click('Build','.toolbar');
+  await click('Edit',tool('Build'));
+  await mapClick(center.x-80,center.y);
+  assert.match(await run("document.querySelector('section[aria-label=Build] .content').textContent"),/Edit track/);
+  await field('Electrification','high-voltage',tool('Build'));
+  await click('Apply changes',tool('Build'));
+  assert.match(await run("document.querySelector('#notice').textContent"),/Track updated/);
+  await mapClick(140,center.y+150);
+  assert.match(await run("document.querySelector('section[aria-label=Build] .content').textContent"),/Edit station/);
+  await field('Station name','Grand Terminal East',tool('Build'));
+  await field('Electrification','third rail',tool('Build'));
+  await click('Apply changes',tool('Build'));
+  assert.match(await run("document.querySelector('#notice').textContent"),/Station updated/);
+  await click('Home','.toolbar');
+  await waitFor('.slots');
+  const builtInfill = await store.load(2);
+  assert.equal(builtInfill.tracks.length,4);
+  assert.equal(builtInfill.stations.length,2);
+  assert.equal(builtInfill.stations[0].lanes,2);
+  assert.equal(builtInfill.stations[0].power,'third rail');
+  const customStation = builtInfill.stations[1];
+  assert.equal(builtInfill.tracks.find(track => track.id === 'existing-track').power,'high-voltage');
+  assert.equal(customStation.name,'Grand Terminal East');
+  assert.equal(customStation.power,'third rail');
+  assert.equal(customStation.lanes,48);
+  assert.equal(customStation.length,304.8);
+  assert.equal(customStation.stationTurn,0);
   await run(`(async () => {
     const {drawBasemap} = await import('./basemap.js');
     const ctx = document.createElement('canvas').getContext('2d');

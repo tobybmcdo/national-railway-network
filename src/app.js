@@ -1,14 +1,16 @@
 import {
-  buildProject, buyCustomTrain, buyTrain, catalog, cities, customCars, customEngines, customTrainDetails,
-  maximumCatalogCars, maximumCustomCars, maximumTrackLanes, newWorld, normalizedPower, pathLength, powerTypes, seatingClasses,
-  stationCenter, stationLayouts, stationLengthRange, stationPlatformSlots, trackTypes, trainModel, validStationLength,
+  buildProject, buyCustomTrain, buyTrain, catalog, cities, customCars, customEngines, customTrainDetails, fleetTrainTypes,
+  maximumCatalogCars, maximumCustomCars, maximumCustomStationTracks, maximumTrackLanes, minimumCustomCars,
+  maximumStationLength, minimumStationLength, newWorld, normalizedPower, pathLength, powerTypes, seatingClasses,
+  routeCatalogCarSteps, sameTrackCharacteristics, stationCenter, stationLayouts, stationLengthRange, stationPassSpeed, stationPlatformSlots,
+  trackTypes, trainModel, trainTypeKey, validateConstructionItem, validateTrackConnections, validStationLength,
 } from './railway.js';
-import { formatLength, formatSpeed } from './units.js';
+import { formatLength, formatSpeed, mapScaleBars } from './units.js';
 import { stationAreaName } from './station-names.js';
 import { allStations, nearbyStationGroup, stationGroups } from './station-groups.js';
-import { closestEndpoint, closestInfrastructure, createProjection, crossoverGeometry, mercator, geographic, overlapsTrackAtSameElevation, stationLaneMapping, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches } from './geometry.js';
-import { compileServices, getActiveTrains, servicePeriods, validateRoute } from './simulation.js';
-import { drawMap, layerOptions } from './map.js';
+import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverGeometry, mercator, geographic, overlapsTrackAtSameElevation, stationLaneMapping, stationOnTrack, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches } from './geometry.js';
+import { compileServices, demandLevels, demandServicesFor, getActiveTrains, maximumServiceTrains, periodIsActive, validateRoute } from './simulation.js';
+import { drawMap, drawRouteSymbol, layerOptions, railPowerStyles } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
 import { boundaryLayers, mapLayerEnabled } from './geography-layers.js';
 import { findToolPosition, toolGap } from './tool-layout.js';
@@ -18,14 +20,14 @@ const notice = document.querySelector('#notice');
 const saves = window.railwaySaves;
 const speeds = [0,1,5,20];
 const routeColorPresets = [
-  ['Signal Red','#d62f3a'], ['Coral','#fa7167'], ['Burnt Orange','#b84c18'], ['Tangerine','#f28b24'],
-  ['Amber','#ffc145'], ['Mustard','#a68416'], ['Chartreuse','#b8d94b'], ['Leaf Green','#429a35'],
-  ['Forest Green','#196441'], ['Mint','#69ddb2'], ['Jade','#008c73'], ['Deep Teal','#006a78'],
-  ['Turquoise','#24c8d2'], ['Sky Blue','#67b9f5'], ['Azure','#207dcf'], ['Royal Blue','#344dbd'],
-  ['Navy','#243264'], ['Periwinkle','#9298f3'], ['Violet','#7844ba'], ['Plum','#69265d'],
-  ['Magenta','#bd3594'], ['Rose Pink','#f18aba'], ['Slate','#647287'], ['White','#ffffff'],
-  ['Black','#000000'], ['Grey','#808080'], ['Red','#ff0000'], ['Orange','#ff8000'],
-  ['Yellow','#ffff00'], ['Green','#00c000'], ['Blue','#0000ff'],
+  ['Black','#000000'], ['Blue','#0000ff'], ['Deep Teal','#006a78'], ['Jade','#008c73'],
+  ['Green','#00c000'], ['Forest Green','#196441'], ['Azure','#207dcf'], ['Navy','#243264'],
+  ['Turquoise','#24c8d2'], ['Royal Blue','#344dbd'], ['Leaf Green','#429a35'], ['Slate','#647287'],
+  ['Sky Blue','#67b9f5'], ['Plum','#69265d'], ['Mint','#69ddb2'], ['Violet','#7844ba'],
+  ['Grey','#808080'], ['Periwinkle','#9298f3'], ['Mustard','#a68416'], ['Burnt Orange','#b84c18'],
+  ['Chartreuse','#b8d94b'], ['Magenta','#bd3594'], ['Signal Red','#d62f3a'], ['Rose Pink','#f18aba'],
+  ['Tangerine','#f28b24'], ['Coral','#fa7167'], ['Red','#ff0000'], ['Orange','#ff8000'],
+  ['Amber','#ffc145'], ['Yellow','#ffff00'], ['White','#ffffff'],
 ];
 const tools = ['Projects','Build','Trains','Stations','Routes','Population','Metrics','Map','Settings','Help'];
 const windows = new Map();
@@ -45,6 +47,8 @@ let noticeTimer;
 let loading = false;
 let repaintFrame = 0;
 let pendingMapPreview;
+let mapDragging = false;
+let zoomMotion;
 
 function element(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -56,20 +60,98 @@ function element(tag, attrs = {}, ...children) {
   return node;
 }
 const div = (style,...children) => element('div',{class:style},...children);
+const dropdownTooltip = element('div',{class:'cursor-popup dropdown-tooltip',hidden:'','aria-hidden':'true'});
+const routeColorMenu = element('div',{class:'cursor-popup route-color-menu',hidden:''});
+const dropdownTooltipDelay = 2000;
+let dropdownHover;
+let dropdownTooltipTimer;
+let colorMenuTarget;
+const deleteColor = action('Delete',() => {
+  const target = colorMenuTarget;
+  hideRouteColorMenu();
+  if (target?.swatch.isConnected) target.remove();
+});
+routeColorMenu.append(deleteColor);
+document.body.append(dropdownTooltip,routeColorMenu);
+function positionCursorPopup(popup,x,y) {
+  const {width,height} = popup.getBoundingClientRect();
+  const left = x+12+width <= window.innerWidth-8 ? x+12 : Math.max(8,x-width-12);
+  const top = y+16+height <= window.innerHeight-8 ? y+16 : Math.max(8,y-height-10);
+  popup.style.left = `${left}px`;
+  popup.style.top = `${top}px`;
+}
+function hideDropdownTooltip() {
+  clearTimeout(dropdownTooltipTimer);
+  dropdownHover = undefined;
+  dropdownTooltip.hidden = true;
+}
+function queueDropdownTooltip(control,event) {
+  hideDropdownTooltip();
+  if (control.matches(':open') || !routeColorMenu.hidden) return;
+  dropdownHover = {control,x:event.clientX,y:event.clientY};
+  dropdownTooltipTimer = setTimeout(() => {
+    const label = control.selectedOptions[0]?.text;
+    if (!label || dropdownHover?.control !== control || !control.isConnected || control.matches(':open')) return;
+    dropdownTooltip.textContent = label;
+    dropdownTooltip.hidden = false;
+    positionCursorPopup(dropdownTooltip,dropdownHover.x,dropdownHover.y);
+  },dropdownTooltipDelay);
+}
+function hideRouteColorMenu() {
+  routeColorMenu.hidden = true;
+  colorMenuTarget = undefined;
+}
+function showRouteColorMenu(event,swatch,remove) {
+  event.preventDefault();
+  hideDropdownTooltip();
+  colorMenuTarget = {swatch,remove};
+  routeColorMenu.hidden = false;
+  const position = event.button === 2 ? event : swatch.getBoundingClientRect();
+  positionCursorPopup(routeColorMenu,position.clientX ?? position.left,position.clientY ?? position.bottom);
+  deleteColor.focus({preventScroll:true});
+}
+function hideCursorPopups() {
+  hideDropdownTooltip();
+  hideRouteColorMenu();
+}
+window.addEventListener('resize',hideCursorPopups);
+document.addEventListener('scroll',hideCursorPopups,true);
+document.addEventListener('pointerdown',event => {
+  if (!routeColorMenu.contains(event.target)) hideRouteColorMenu();
+},true);
+document.addEventListener('keydown',event => {
+  if (event.key !== 'Escape' || routeColorMenu.hidden) return;
+  event.stopPropagation();
+  colorMenuTarget.swatch.focus({preventScroll:true});
+  hideRouteColorMenu();
+},true);
 const p = text => element('p',{},text);
 const small = text => element('small',{},text);
 const title = text => element('h3',{},text);
-function tell(message) {
+let noticeMotion;
+function tell(message,placementNotice = false) {
   clearTimeout(noticeTimer);
+  noticeMotion?.cancel();
   notice.textContent = message;
-  noticeTimer = setTimeout(() => { notice.textContent = ''; },4500);
+  if (placementNotice && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    noticeMotion = notice.animate([
+      {transform:'scale(1.18)',opacity:1,offset:0},
+      {transform:'scale(1)',opacity:1,offset:.2,easing:'ease-out'},
+      {transform:'scale(1)',opacity:1,offset:.78},
+      {transform:'scale(.92)',opacity:0,offset:1},
+    ],{duration:3600,fill:'forwards'});
+  }
+  noticeTimer = setTimeout(() => {
+    notice.textContent = '';
+    noticeMotion?.cancel();
+  },placementNotice ? 3600 : 4500);
 }
 function action(label, fn, options = {}) {
   const button = element('button',{type:'button',class:options.primary ? 'primary' : '',title:options.title,'aria-label':options.label},label);
   if (options.active != null) button.setAttribute('aria-pressed',options.active);
   button.disabled = !!options.disabled;
   button.addEventListener('click',async event => {
-    try { await fn(event); } catch (error) { tell(error.message); }
+    try { await fn(event); } catch (error) { tell(error.message,options.placementNotice); }
   });
   return button;
 }
@@ -82,11 +164,22 @@ function integer(value,min,max,options = {}) {
   return input('number',value,{min,max,step:1,required:'',...options});
 }
 function select(values, value) {
-  const node = element('select',{},values.map(option => {
+  const display = element('button',{type:'button',class:'select-value'},element('selectedcontent'));
+  const node = element('select',{},display,values.map(option => {
     const [id,label] = Array.isArray(option) ? option : [option,option];
     return element('option',{value:id},String(label));
   }));
   if (value != null) node.value = value;
+  node.addEventListener('pointerenter',event => queueDropdownTooltip(node,event));
+  node.addEventListener('pointermove',event => {
+    if (dropdownHover?.control !== node) return;
+    dropdownHover.x = event.clientX;
+    dropdownHover.y = event.clientY;
+    if (!dropdownTooltip.hidden) positionCursorPopup(dropdownTooltip,event.clientX,event.clientY);
+  });
+  for (const type of ['pointerleave','pointerdown','keydown','blur','input']) {
+    node.addEventListener(type,hideDropdownTooltip);
+  }
   return node;
 }
 function field(label,control,{shiftStep = 1} = {}) {
@@ -140,7 +233,6 @@ function field(label,control,{shiftStep = 1} = {}) {
   function syncDropdown() {
     previous.disabled = nextValue(-1) === null;
     next.disabled = nextValue(1) === null;
-    if (!numeric) control.title = control.selectedOptions[0]?.text ?? '';
   }
   control.addEventListener('input',syncDropdown);
   control.addEventListener('change',syncDropdown);
@@ -168,10 +260,12 @@ async function readSlots() {
 }
 
 async function home() {
+  hideCursorPopups();
   cancelToolDrag?.();
   clearMapTiles();
   speed = 0;
   world = null;
+  finishZoom();
   canvas = null;
   toolResize.disconnect();
   windows.clear();
@@ -268,12 +362,15 @@ function overviewZoom() {
   return Math.min(canvas.clientWidth/6800000,canvas.clientHeight/4100000);
 }
 function showUS(schedule = repaint) {
+  finishZoom();
   camera = {center:{lat:38.8,lon:-96},zoom:overviewZoom()};
   schedule();
 }
 function startWorld(id, value, view) {
   slot = id;
   world = value;
+  const storedColors = localStorage.getItem(routeColorsKey());
+  if (storedColors !== null) world.colors = JSON.parse(storedColors);
   speed = 0;
   placement = null;
   pendingMapPreview = undefined;
@@ -294,12 +391,14 @@ function startWorld(id, value, view) {
   hint.hidden = true;
   trackReadout = div('track-readout');
   trackReadout.hidden = true;
-  viewport.append(div('map-controls',
+  const scale = element('div',{class:'map-scale',role:'group','aria-label':'Map scale'},
+    div('map-scale-bar'),div('map-scale-bar'));
+  viewport.append(div('map-bottom-left',div('map-controls',
     action('+',() => zoomAt(1.6),{label:'Zoom in'}),
     action('−',() => zoomAt(.625),{label:'Zoom out'}),
-    action('City',() => { camera = {center:world.city,zoom:.024}; repaint(); }),
+    action('City',() => { finishZoom(); camera = {center:world.city,zoom:.024}; repaint(); }),
     action('U.S.',() => showUS())
-  ),hint,trackReadout);
+  ),scale),hint,trackReadout);
   clock = element('span',{id:'clock'});
   const speedButtons = speeds.map(rate => action(rate ? `${rate}×` : 'Pause',() => {
     speed = rate;
@@ -313,11 +412,38 @@ function startWorld(id, value, view) {
     : element('button',{type:'button','aria-disabled':'true',title:'Coming soon'},name)));
   const status = div('statusbar',
     element('strong',{},world.name),
+    trackKeyView(),
     div('row',clock,speedButtons));
   app.replaceChildren(div('game',toolbar,viewport,status));
+  updateTrackKey();
   bindMap();
   if (view || world.stations.length || world.tracks.length || world.projects.some(project => project.items.length)) repaint();
   else showUS();
+}
+function trackKeyView() {
+  const keyItem = (name,attributes,color) => {
+    const swatch = element('span',{class:'track-key-swatch','aria-hidden':'true',...attributes});
+    if (color) swatch.style.color = color;
+    return element('small',{},swatch,name);
+  };
+  const powerNames = {none:'No power','third rail':'Third rail (3R)','low-voltage':'Low-voltage (LV)',
+    'high-voltage':'High-voltage (HV)'};
+  return element('aside',{class:'track-key','aria-label':'Track key'},
+    div('track-key-group',keyItem('At grade',{'data-elevation':'surface'}),
+      keyItem('Elevated',{'data-elevation':'elevated'}),keyItem('Tunnel',{'data-elevation':'tunnel'})),
+    div('track-key-group',...Object.entries(railPowerStyles).map(([power,{color}]) =>
+      keyItem(powerNames[power],null,color)),keyItem('Change',{'data-joint':''})));
+}
+function updateTrackKey() {
+  const key = app.querySelector('.track-key');
+  const boxed = world.trackKeyPlacement === 'map';
+  const target = boxed ? viewport : app.querySelector('.statusbar');
+  key.classList.toggle('track-key-box',boxed);
+  key.hidden = world.trackKeyVisible === false;
+  if (key.parentElement !== target) {
+    if (boxed) target.append(key);
+    else target.insertBefore(key,target.lastElementChild);
+  }
 }
 function updateStatus() {
   const day = Math.floor(world.clock/1440) + 1;
@@ -329,12 +455,18 @@ function activeDraft() {
   return world.projects.find(project => project.id === selectedProject);
 }
 function queueRepaint() {
-  if (!repaintFrame) repaintFrame = requestAnimationFrame(() => {
+  if (!repaintFrame) repaintFrame = requestAnimationFrame(time => {
     repaintFrame = 0;
-    repaint();
+    if (zoomMotion) advanceZoom(time);
+    repaint(true);
+    if (zoomMotion) queueRepaint();
   });
 }
-function repaint() {
+function repaint(fromFrame = false) {
+  if ((mapDragging || zoomMotion) && !fromFrame) {
+    queueRepaint();
+    return;
+  }
   if (repaintFrame) cancelAnimationFrame(repaintFrame);
   repaintFrame = 0;
   if (!canvas?.isConnected || !world) return;
@@ -344,27 +476,51 @@ function repaint() {
   const current = new Map();
   const moment = world.clock % 1440;
   for (const entry of schedules) {
-    const onDuty = moment >= entry.period.start && moment < entry.period.end;
+    const onDuty = periodIsActive(entry.period,moment);
     if (!current.has(entry.route.id) || onDuty) current.set(entry.route.id,entry);
   }
-  drawMap(canvas,camera,world,{
+  const view = drawMap(canvas,camera,world,{
     repaint,
-    drafts:activeDraft()?.items,preview,anchor:placement?.start?.laneMap ? undefined : placement?.start?.point,
+    dragging:mapDragging,
+    zooming:!!zoomMotion,
+    drafts:activeDraft()?.items,preview,anchor:placement?.editTarget?.point ?? placement?.start?.trackPosition?.point ??
+      hoveredConnection?.trackPosition?.point ?? (placement?.start?.laneMap ? undefined : placement?.start?.point),
     laneConnections:[placement?.start,placement?.end,hoveredConnection].filter(snap => snap?.laneMap),
     inactiveDrafts:windows.has('Build')
       ? world.projects.flatMap(project => project.id === selectedProject ? [] : project.items)
       : [],
     routes:[...current.values()],trains:getActiveTrains(schedules,world.clock),
   });
+  const latitude = view.unproject({x:0,y:canvas.clientHeight-24}).lat;
+  const bars = viewport.querySelector('.map-scale').children;
+  mapScaleBars(camera.zoom/Math.cos(latitude*Math.PI/180)).forEach(({label,width},index) => {
+    const bar = bars[index];
+    if (bar.textContent !== label) bar.textContent = label;
+    const pixels = `${Math.round(width*2)/2}px`;
+    if (bar.style.getPropertyValue('--scale-width') !== pixels) bar.style.setProperty('--scale-width',pixels);
+  });
   updateStatus();
 }
-function zoomAt(factor,x = canvas.clientWidth/2,y = canvas.clientHeight/2,schedule = repaint) {
-  const nextZoom = camera.zoom*factor;
+function zoomAt(factor) {
+  const nextZoom = (zoomMotion?.target ?? camera.zoom)*factor;
   if (factor < 1 && nextZoom <= overviewZoom()) {
-    if (camera.zoom !== overviewZoom() || camera.center.lat !== 38.8 || camera.center.lon !== -96) showUS(schedule);
+    if (zoomMotion || camera.zoom !== overviewZoom() || camera.center.lat !== 38.8 || camera.center.lon !== -96) showUS();
     return;
   }
-  const zoom = Math.min(4,nextZoom);
+  queueZoom(factor,{x:canvas.clientWidth/2,y:canvas.clientHeight/2});
+}
+function queueZoom(factor,point,preview) {
+  const target = Math.max(overviewZoom(),Math.min(4,(zoomMotion?.target ?? camera.zoom)*factor));
+  if (target === camera.zoom && !zoomMotion) return;
+  zoomMotion = {target,point,lastFrame:zoomMotion?.lastFrame,preview};
+  canvas.classList.add('zooming');
+  queueRepaint();
+}
+function finishZoom() {
+  zoomMotion = undefined;
+  canvas?.classList.remove('zooming');
+}
+function setMapZoom(zoom,x,y) {
   if (zoom === camera.zoom) return;
   const center = mercator(camera.center);
   const dx = x-canvas.clientWidth/2;
@@ -375,9 +531,20 @@ function zoomAt(factor,x = canvas.clientWidth/2,y = canvas.clientHeight/2,schedu
     y:center.y-dy*focalShift,
   });
   camera.zoom = zoom;
-  schedule();
+}
+function advanceZoom(time) {
+  const {target,point,lastFrame,preview} = zoomMotion;
+  const difference = Math.log(target/camera.zoom);
+  const elapsed = lastFrame == null ? 1000/60 : time-lastFrame;
+  const finished = Math.abs(difference) < .002;
+  setMapZoom(finished ? target : camera.zoom*Math.exp(difference*(1-Math.exp(-elapsed/38))),point.x,point.y);
+  if (preview) pendingMapPreview = preview;
+  if (finished) finishZoom();
+  else zoomMotion.lastFrame = time;
 }
 function bindMap() {
+  mapDragging = false;
+  finishZoom();
   let down;
   function mouse(event) {
     const rect = canvas.getBoundingClientRect();
@@ -387,14 +554,15 @@ function bindMap() {
     return createProjection(camera.center,camera.zoom,canvas.clientWidth,canvas.clientHeight).unproject(point);
   }
   function updatePreview(point) {
-    if (!placement || placement.end || placement.kind === 'delete') return;
+    if (!placement || placement.end || ['delete','edit'].includes(placement.kind)) return;
     const position = mapPosition(point);
     const {start,lanes} = placement;
     const target = snapped(position);
-    if (start && samePoint(start.point,target.point)) clearPreview();
+    if (target.incompatible || (start && (samePoint(start.point,target.point) ||
+      (start.trackPosition && !target.trackPosition)))) clearPreview();
     else {
       hoveredConnection = target.item
-        ? {...target,laneMap:placementLaneMapping(target,lanes,!start)} : null;
+        ? {...target,laneMap:placementLaneMapping(target,lanes,!start)} : target.trackPosition ? target : null;
       if (start) {
         if (placement.kind === 'crossover' && !target.item) clearPreview();
         else {
@@ -405,18 +573,28 @@ function bindMap() {
     }
   }
   function queuePreview(point) {
-    if (!placement || placement.end || placement.kind === 'delete') return;
+    if (!placement || placement.end || ['delete','edit'].includes(placement.kind)) return;
     pendingMapPreview = () => updatePreview(point);
+    if (zoomMotion) zoomMotion.preview = pendingMapPreview;
+    queueRepaint();
+  }
+  function panTo(point) {
+    camera.center = geographic({x:down.center.x-(point.x-down.x)/camera.zoom,
+      y:down.center.y+(point.y-down.y)/camera.zoom});
     queueRepaint();
   }
   canvas.addEventListener('wheel',event => {
     event.preventDefault();
     const point = mouse(event);
-    zoomAt(Math.exp(-event.deltaY*.0015),point.x,point.y,queueRepaint);
-    if (!down) queuePreview(point);
+    const delta = event.deltaY*(event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1);
+    queueZoom(Math.exp(-delta*.0015),point,down ? null : () => updatePreview(point));
   },{passive:false});
   canvas.addEventListener('pointerdown',event => {
     if (event.button !== 0) return;
+    if (zoomMotion) {
+      finishZoom();
+      queueRepaint();
+    }
     pendingMapPreview = undefined;
     canvas.setPointerCapture(event.pointerId);
     down = {...mouse(event),center:mercator(camera.center),moving:false};
@@ -427,18 +605,22 @@ function bindMap() {
       const dx = point.x-down.x;
       const dy = point.y-down.y;
       if (down.moving || Math.hypot(dx,dy)>4) {
-        if (!down.moving && !placement?.end) clearPreview();
+        if (!down.moving) {
+          if (!placement?.end) clearPreview();
+          mapDragging = true;
+        }
         down.moving = true;
-        camera.center = geographic({x:down.center.x-dx/camera.zoom,y:down.center.y+dy/camera.zoom});
-        queueRepaint();
+        panTo(point);
       }
     } else queuePreview(point);
   });
   canvas.addEventListener('pointerup',async event => {
     const shouldPlace = down && !down.moving && placement;
+    if (down?.moving) panTo(mouse(event));
+    mapDragging = false;
     down = null;
     if (shouldPlace) {
-      try { await place(mapPosition(mouse(event))); } catch (error) { tell(error.message); }
+      try { await place(mapPosition(mouse(event))); } catch (error) { tell(error.message,true); }
     }
   });
   function hidePreview() {
@@ -447,7 +629,13 @@ function bindMap() {
     queueRepaint();
   }
   canvas.addEventListener('pointerleave',hidePreview);
-  canvas.addEventListener('pointercancel',() => { down = null; hidePreview(); });
+  canvas.addEventListener('pointercancel',() => {
+    const wasDragging = mapDragging;
+    mapDragging = false;
+    down = null;
+    hidePreview();
+    if (wasDragging) queueRepaint();
+  });
 }
 function samePoint(a,b) {
   return a.lat === b.lat && a.lon === b.lon;
@@ -459,9 +647,17 @@ function placementPreview(end) {
   return {...placement,...sectionGeometry(end)};
 }
 function sectionGeometry(end) {
-  const {start,lanes,kind,platformSlots,platformWidth} = placement;
+  const {start,lanes,kind,platformSlots,platformWidth,customLength,stationTurn} = placement;
+  if (start.trackPosition) {
+    const {track,trackType,power,elevation} = start.trackPosition.track;
+    const platforms = Math.min(placement.platforms,lanes+1);
+    const slots = stationPlatformSlots(lanes,platforms,platformSlots);
+    return {lanes,track,trackType,power,elevation,platforms,platformSlots:slots,
+      ...stationOnTrack(start.trackPosition,end.trackPosition,{lanes,platformSlots:slots,platformWidth,
+        sourceFirst:end.sourceFirst,stationFirst:end.stationFirst})};
+  }
   return trackSectionGeometry(start,end,lanes,kind,
-    kind === 'station' ? {platformSlots,platformWidth} : undefined);
+    kind === 'station' ? {platformSlots,platformWidth,customLength,stationTurn} : undefined);
 }
 function showPlacementReadout({x,y}) {
   const station = preview.kind === 'station';
@@ -470,6 +666,7 @@ function showPlacementReadout({x,y}) {
   const label = formatLength(length,world.units,!station);
   const percent = Number.isFinite(curve) ? `${Math.ceil(curve)}%` : '∞%';
   const details = [label];
+  if (station) details.push(`Platform tracks: ${formatSpeed(stationPassSpeed(preview),world.units)}`);
   if (curve > 0) details.push(`Curve ${percent}`);
   if (!station) details.push(curve > 0 ? `Curve limit ${formatSpeed(trackCurveSpeed(curve),world.units,true)}` : 'No curve limit');
   trackReadout.textContent = details.join(' · ');
@@ -481,21 +678,26 @@ function showPlacementReadout({x,y}) {
   trackReadout.style.top = Math.max(0,top)+'px';
 }
 function snapped(point) {
+  if (placement.customLength && placement.start) return {point};
+  if (placement.kind === 'station' && !placement.customLength && (!placement.start || placement.start.trackPosition)) {
+    const source = placement.start?.trackPosition?.track;
+    const radius = Math.min(100/Math.cos(point.lat*Math.PI/180),10/camera.zoom);
+    const trackPosition = closestTrackPosition(point,source ? [source] : world.tracks,radius,true);
+    if (trackPosition) return {point:trackPosition.point,trackPosition};
+    if (source) return {point};
+  }
   const drafts = activeDraft()?.items ?? [];
   const tracks = tracksWithStationApproaches([...world.tracks,...drafts.filter(item => item.kind === 'track')],drafts);
   const items = [...world.stations,...tracks,...drafts.filter(item => item.kind === 'station')];
-  const candidates = placement.kind === 'crossover'
-    ? items.filter(item => item.lanes >= 2 && (!placement.start ||
-      (item.id !== placement.start.item.id && sameTrackType(item,placement.start.item)
-        && item.elevation === placement.start.item.elevation
-        && normalizedPower(item.power) === normalizedPower(placement.start.item.power))))
-    : items.filter(item => item.track === placement.track
-      && ((item.trackType === 'maglev') === (placement.trackType === 'maglev')));
+  const crossover = placement.kind === 'crossover';
+  const candidates = crossover
+    ? items.filter(item => item.lanes >= 2 && item.id !== placement.start?.item.id)
+    : items.filter(item => !placement.customLength || item.kind === 'track');
+  const expected = crossover ? placement.start?.item : placement;
   const radius = Math.min(100,12/camera.zoom*Math.cos(point.lat*Math.PI/180));
-  return closestEndpoint(point,candidates,radius,placement.lanes) ?? {point};
-}
-function sameTrackType(a,b) {
-  return a.track === b.track && (a.trackType ?? 'standard') === (b.trackType ?? 'standard');
+  const compatible = candidates.filter(item => !expected || sameTrackCharacteristics(item,expected));
+  return closestEndpoint(point,compatible,radius,placement.lanes) ??
+    (closestEndpoint(point,candidates,radius,placement.lanes) ? {point,incompatible:true} : {point});
 }
 function startPlacement(data) {
   placement = data;
@@ -507,8 +709,12 @@ function updatePlacement() {
   hint.hidden = !placement;
   if (placement) {
     const message = placement.kind === 'delete' ? 'Click a track or station in the selected draft to delete it.'
+      : placement.kind === 'edit' ? 'Click built track, a station, or an item in the selected draft to edit it.'
       : placement.kind === 'crossover' ? `Click the ${placement.start ? 'second' : 'first'} multi-track endpoint.`
       : placement.end ? 'Choose the track connections in Build.'
+      : placement.start?.trackPosition ? 'Click the station end on the same track.'
+      : placement.customLength ? (placement.start ? 'Move the pointer to aim, then click to place the station.'
+        : 'Click the custom station start point.')
       : `Click the ${placement.kind} ${placement.start ? 'end' : 'start'} point.`;
     const cancel = placement.start ? action('Cancel',cancelPlacement) : null;
     hint.replaceChildren(div('row',message,cancel));
@@ -522,29 +728,43 @@ function clearPreview() {
   trackReadout.hidden = true;
 }
 function cancelPlacement() {
-  const hadEndConnection = !!placement?.end;
+  const refreshBuild = placement?.end || placement?.editTarget;
   if (placement) {
     delete placement.start;
     delete placement.end;
+    delete placement.editTarget;
   }
   clearPreview();
   if (world) updatePlacement();
-  if (hadEndConnection) refresh('Build');
+  if (refreshBuild) refresh('Build');
 }
 function place(point) {
   if (placement.end || stationNameLookups.has(placement)) return;
   if (!validBuildNumbers()) return;
+  if (placement.kind === 'edit') {
+    const draft = activeDraft();
+    const drafts = draft?.items ?? [];
+    const tracks = tracksWithStationApproaches([...world.tracks,...drafts.filter(item => item.kind === 'track')],drafts);
+    const item = closestInfrastructure(point,[...tracks,...world.stations,...drafts.filter(item => item.kind === 'station')],10/camera.zoom);
+    if (!item) throw new Error('Click near a track or station to edit it.');
+    placement.editTarget = {id:item.id,point,projectId:drafts.some(candidate => candidate.id === item.id) ? draft.id : undefined};
+    refresh('Build');
+    updatePlacement();
+    return;
+  }
   if (placement.kind === 'delete') {
     const draft = activeDraft();
     const items = draft?.items ?? [];
     const item = closestInfrastructure(point,tracksWithStationApproaches(items,items),10/camera.zoom);
     if (!item) throw new Error('Click a track or station in the selected draft.');
     removeDraftItem(draft,item);
-    tell('Removed from the draft.');
+    tell('Removed from the draft.',true);
     return;
   }
   const end = snapped(point);
+  if (end.incompatible) throw new Error('Connected track and stations must match in track type, gauge, and elevation.');
   const {start,lanes} = placement;
+  if (start?.trackPosition && !end.trackPosition) throw new Error('Choose an end on the same track, leaving room for the approach.');
   if (placement.kind === 'crossover') {
     if (!end.item) throw new Error('Choose a compatible multi-track endpoint.');
     if (!start) {
@@ -559,6 +779,9 @@ function place(point) {
     return;
   }
   if (!start) {
+    if (end.trackPosition && !activeDraft() && selectedProject !== '') {
+      throw new Error('Choose a project in progress or select Create a project on placement.');
+    }
     hoveredConnection = null;
     if (needsLaneMapping(end,lanes)) end.laneMap = placementLaneMapping(end,lanes,true);
     placement.start = end;
@@ -566,6 +789,15 @@ function place(point) {
     return;
   }
   if (samePoint(start.point,end.point)) throw new Error('Choose two different points.');
+  if (start.trackPosition && lanes !== start.trackPosition.track.lanes) {
+    placement.end = end;
+    hoveredConnection = null;
+    preview = placementPreview(end);
+    trackReadout.hidden = true;
+    updatePlacement();
+    refresh('Build');
+    return;
+  }
   if (needsLaneMapping(end,lanes)) {
     end.laneMap = placementLaneMapping(end,lanes,false);
   }
@@ -599,17 +831,22 @@ async function finishSection(end) {
   if (placement.kind === 'station') {
     if (curvePercent > 100) throw new Error('Station curve is too tight. Choose a gentler curve.');
     if (!validStationLength(geometry.length)) throw new Error(`Station length must be ${stationLengthRange(world.units)}.`);
+    const cut = geometry.trackReplacement;
+    if (cut && activeDraft()?.items.some(item => {
+      const other = item.trackReplacement;
+      return other?.itemId === cut.itemId && other.from <= cut.to && cut.from <= other.to;
+    })) throw new Error('Leave room for approaches between stations on the same track.');
     geometry.name = nearbyStationGroup(world,geometry)?.name || placement.name;
     if (!geometry.name) {
       const pending = placement;
       if (stationNameLookups.has(pending)) return;
       const currentProject = selectedProject;
-      const endLanes = end.laneMap?.join(',');
+      const endLanes = JSON.stringify([end.laneMap,end.sourceFirst,end.stationFirst]);
       stationNameLookups.add(pending);
       try {
         const area = await stationAreaName(stationCenter(geometry),window.railwayMap.readTile);
         if (placement !== pending || placement.start !== start || selectedProject !== currentProject
-          || end.laneMap?.join(',') !== endLanes) return;
+          || JSON.stringify([end.laneMap,end.sourceFirst,end.stationFirst]) !== endLanes) return;
         geometry.name = availableStationName(area);
       } finally {
         stationNameLookups.delete(pending);
@@ -625,8 +862,12 @@ async function finishSection(end) {
   finishPlacement(geometry);
 }
 function validBuildNumbers() {
-  const invalid = windows.get('Build')?.panel.querySelector('input[type=number]:invalid');
-  return !invalid || invalid.reportValidity();
+  const owner = placement?.customLength ? 'Stations' : 'Build';
+  const invalid = windows.get(owner)?.panel.querySelector('input[type=number]:invalid');
+  if (!invalid) return true;
+  invalid.focus();
+  tell(invalid.validationMessage,true);
+  return false;
 }
 function availableStationName(area) {
   const names = new Set(allStations(world).map(item => item.name));
@@ -638,6 +879,7 @@ function availableStationName(area) {
 function finishPlacement(geometry) {
   const {start,end,...data} = placement;
   const item = {...data,id:crypto.randomUUID(),...geometry};
+  validateTrackConnections([...world.tracks,...world.stations,...(activeDraft()?.items ?? []),item],[item]);
   const overlap = item.kind === 'track' && overlapsTrackAtSameElevation(item,[
     ...world.tracks,...world.stations,...world.projects.flatMap(project => project.items),
   ]);
@@ -653,7 +895,7 @@ function finishPlacement(geometry) {
     refresh('Stations');
     refresh('Routes');
   }
-  tell(overlap ? `Added to ${project.name}. Tracks overlap at the same elevation.` : `Added to ${project.name}.`);
+  tell(overlap ? `Added to ${project.name}. Tracks overlap at the same elevation.` : `Added to ${project.name}.`,true);
 }
 function createProject(name = `Project ${world.projects.length+1}`) {
   const project = {id:crypto.randomUUID(),name,items:[]};
@@ -694,7 +936,7 @@ function restoreConstruction(redo) {
     try {
       schedules = compileServices({...world,tracks:snapshot.tracks,stations:snapshot.stations});
     } catch {
-      tell('Undo would break a saved route.');
+      tell('Undo would break a saved route.',true);
       return;
     }
     world.tracks = snapshot.tracks.slice();
@@ -714,7 +956,7 @@ function restoreConstruction(redo) {
   to.push(change);
   cancelPlacement();
   for (const tool of ['Build','Projects','Stations','Routes']) refresh(tool);
-  tell(redo ? 'Construction change redone.' : 'Construction change undone.');
+  tell(redo ? 'Construction change redone.' : 'Construction change undone.',true);
 }
 
 const renderers = { Build:buildView,Projects:projectView,Trains:trainView,Stations:stationView,Routes:routeView,Map:mapView,Settings:settingsView };
@@ -771,11 +1013,12 @@ const toolResize = new ResizeObserver(entries => {
   }
 });
 function closeTool(name) {
+  if (name === 'Routes') hideRouteColorMenu();
   const {panel} = windows.get(name);
   toolResize.unobserve(panel);
   panel.remove();
   windows.delete(name);
-  if (name === 'Build') {
+  if ((name === 'Build' && !placement?.customLength) || (name === 'Stations' && placement?.customLength)) {
     placement = null;
     cancelPlacement();
   }
@@ -792,10 +1035,10 @@ function fitTool(panel, occupied, bounds, preferred) {
   positionTool(panel,position);
   return position;
 }
-function fitToolContent(panel,compact = false) {
+function fitToolContent(panel,compact = false,preferredWidth,preferredPosition) {
   const content = panel.querySelector('.content');
   updateToolColumns(panel);
-  if (!compact && content.scrollHeight <= content.clientHeight && content.scrollWidth <= content.clientWidth) return;
+  if (!compact && !preferredWidth && content.scrollHeight <= content.clientHeight && content.scrollWidth <= content.clientWidth) return;
   const bounds = toolBounds();
   const current = toolRect(panel);
   const style = getComputedStyle(panel);
@@ -804,9 +1047,10 @@ function fitToolContent(panel,compact = false) {
   const occupied = [...windows.values()].filter(other => other.panel !== panel).map(other => toolRect(other.panel));
   const edges = [0,bounds.width,...occupied.flatMap(rect => [rect.x-toolGap,rect.x+rect.width+toolGap])]
     .filter(edge => edge >= 0 && edge <= bounds.width);
-  const widths = [...new Set([current.width,...edges.flatMap(left => edges.map(right => right-left))])]
+  const targetWidth = preferredWidth ?? current.width;
+  const widths = [...new Set([targetWidth,current.width,...edges.flatMap(left => edges.map(right => right-left))])]
     .filter(width => width >= minWidth && width <= bounds.width)
-    .sort((a,b) => Math.abs(a-current.width)-Math.abs(b-current.width));
+    .sort((a,b) => Math.abs(a-targetWidth)-Math.abs(b-targetWidth));
   const {width,maxWidth} = panel.style;
   panel.style.maxWidth = bounds.width+'px';
   content.style.flex = 'none';
@@ -819,12 +1063,15 @@ function fitToolContent(panel,compact = false) {
       const height = Math.max(minHeight,Math.ceil(content.getBoundingClientRect().height +
         panel.firstElementChild.getBoundingClientRect().height + panel.offsetHeight-panel.clientHeight));
       if (candidate === current.width) neededHeight = height;
-      const preferred = {...current,width:candidate,height:compact ? height : Math.max(current.height,height)};
+      const preferred = {...current,...preferredPosition,width:candidate,height:compact ? height : Math.max(current.height,height)};
       const minimum = {width:candidate,height};
       if (content.scrollWidth <= content.clientWidth) {
         position = findToolPosition(preferred,minimum,occupied,bounds);
-        if (position) break;
       }
+      if (!position && candidate === preferredWidth) {
+        position = findToolPosition(preferred,{width:candidate,height:minHeight},occupied,bounds);
+      }
+      if (position) break;
     }
     if (position) break;
   }
@@ -873,6 +1120,13 @@ function toggleTool(name) {
 }
 function openTool(name) {
   cancelToolDrag?.();
+  if (name === 'Build' && placement?.customLength) {
+    const stations = windows.get('Stations');
+    stations.state.creatingCustom = false;
+    placement = null;
+    cancelPlacement();
+    stations.render();
+  }
   if (windows.has(name)) {
     windows.get(name).panel.style.zIndex = ++zIndex;
     return;
@@ -881,11 +1135,25 @@ function openTool(name) {
   const panel = element('section',{class:'tool','aria-label':name});
   const state = {};
   let fittedHeight;
+  let renderedTab;
+  let trainBoundsBeforeCustom;
   const render = () => {
     content.replaceChildren(...renderers[name](state,render).filter(child => child != null));
     if (!panel.isConnected) return;
     const compact = fittedHeight == null || fittedHeight === panel.offsetHeight;
-    fitToolContent(panel,compact);
+    let preferredWidth;
+    let preferredPosition;
+    if (name === 'Trains' && state.tab !== renderedTab) {
+      if (state.tab === 'Custom') {
+        trainBoundsBeforeCustom = toolRect(panel);
+        preferredWidth = Math.max(customTrainWidth(state.consist.cars.length),trainBoundsBeforeCustom.width);
+      } else if (renderedTab === 'Custom') {
+        preferredWidth = trainBoundsBeforeCustom.width;
+        preferredPosition = trainBoundsBeforeCustom;
+      }
+    }
+    renderedTab = state.tab;
+    fitToolContent(panel,compact,preferredWidth,preferredPosition);
     if (compact) fittedHeight = panel.offsetHeight;
   };
   let settleAnimation;
@@ -965,6 +1233,24 @@ function tabs(names, selected, change) {
 }
 
 function endConnectionControls(snap) {
+  if (snap?.trackPosition) {
+    const stationLanes = placement.lanes;
+    const sourceLanes = snap.trackPosition.track.lanes;
+    const count = Math.min(stationLanes,sourceLanes);
+    const targetsExisting = stationLanes < sourceLanes;
+    const choices = Math.max(stationLanes,sourceLanes)-count+1;
+    const key = targetsExisting ? 'sourceFirst' : 'stationFirst';
+    const control = select(Array.from({length:choices},(_,first) => [
+      first,count === 1 ? `Track ${first+1}` : `Tracks ${first+1}–${first+count}`,
+    ]),snap[key] ?? Math.floor((choices-1)/2));
+    control.addEventListener('change',() => {
+      snap[key] = Number(control.value);
+      preview = placementPreview(snap);
+      repaint();
+    });
+    return div('stack',title('Track connections'),
+      field(targetsExisting ? 'Existing track group' : 'Station track group',control));
+  }
   if (!snap?.laneMap || snap.item.lanes === 1) return null;
   function updateConnectionPreview() {
     if (placement.end) preview = placementPreview(placement.end);
@@ -1021,8 +1307,68 @@ function buildModeIcon(label,path,change,active) {
   return button;
 }
 
-function buildView(state, render) {
-  const mode = state.mode ?? 'Track';
+function infrastructureEditor(target) {
+  if (!target) return [];
+  const project = target.projectId ? activeDraft() : null;
+  const item = (target.projectId ? project?.items ?? [] : [...world.tracks,...world.stations])
+    .find(candidate => candidate.id === target.id);
+  if (!item || (target.projectId && project.id !== target.projectId)) return [];
+  const station = item.kind === 'station';
+  const name = station ? input('text',item.name,{maxlength:60,required:''}) : null;
+  const power = select(Object.entries(powerTypes),normalizedPower(item.power));
+  const elevation = select([['surface','At grade'],['elevated','Elevated'],['tunnel','Tunnel']],item.elevation);
+  const types = Object.entries(trackTypes).filter(([,type]) => item.customLength || item.lanes <= type.maxLanes);
+  if (item.trackType == null && item.lanes > trackTypes.standard.maxLanes) types.unshift(['',{name:'Standard'}]);
+  const type = select(types.map(([id,trackType]) => [id,trackType.name]),item.trackType ?? (item.lanes > 4 ? '' : 'standard'));
+  const gauge = select([['standard','Standard'],['narrow','Narrow']],item.track);
+  function updateGauge() {
+    gauge.disabled = !!type.value && type.value !== 'standard';
+    if (gauge.disabled) gauge.value = 'standard';
+  }
+  type.addEventListener('change',updateGauge);
+  updateGauge();
+  const save = action('Apply changes',() => {
+    if (name && !name.reportValidity()) return;
+    const updated = {...item,power:power.value === normalizedPower(item.power) ? item.power : power.value};
+    if (name) updated.name = name.value.trim();
+    if (!item.trackReplacement) {
+      updated.track = gauge.value;
+      updated.trackType = type.value || undefined;
+      updated.elevation = elevation.value;
+    }
+    validateConstructionItem(updated,world.units);
+    if (!sameTrackCharacteristics(item,updated)) {
+      validateTrackConnections([...world.tracks,...world.stations,...(project?.items ?? [])], [updated]);
+    }
+    if (project) {
+      editConstruction(() => updateDraftItems(project,project.items.map(candidate => candidate.id === item.id ? updated : candidate)));
+    } else {
+      const key = station ? 'stations' : 'tracks';
+      const next = {...world,[key]:world[key].map(candidate => candidate.id === item.id ? updated : candidate)};
+      let services;
+      try {
+        services = compileServices(next);
+      } catch (error) {
+        throw new Error(`This edit would break a saved route. ${error.message}`);
+      }
+      editConstruction(() => {
+        world[key] = next[key];
+        schedules = services;
+      },{built:true});
+    }
+    for (const tool of ['Build','Projects','Stations','Routes']) refresh(tool);
+    repaint();
+    tell(station ? 'Station updated.' : 'Track updated.',true);
+  },{primary:true,placementNotice:true});
+  return [title(station ? 'Edit station' : 'Edit track'),div('fields',name && field('Station name',name),
+    field('Electrification',power),!item.trackReplacement && field('Elevation',elevation),
+    !item.trackReplacement && field('Track type',type),!item.trackReplacement && field('Track Gauge',gauge)),
+    div('row',save,action('Deselect',cancelPlacement))];
+}
+
+function buildView(state, render, custom = false) {
+  const mode = custom ? 'Station' : state.mode ?? 'Track';
+  const advancedSettings = custom || state.advanced;
   const advanced = switchToggle('ADVANCED',!!state.advanced,value => {
     state.advanced = value;
     render();
@@ -1035,7 +1381,7 @@ function buildView(state, render) {
     cancelPlacement();
     render();
   }
-  const options = tabs(['Track','Station'],mode,changeMode);
+  const options = tabs(['Track','Station','Edit'],mode,changeMode);
   options.classList.add('build-modes');
   options.append(
     buildModeIcon('Add crossover','M2 6 C8 6 9 7 12 12 S16 18 22 18 M2 18 C8 18 9 17 12 12 S16 6 22 6',
@@ -1044,40 +1390,58 @@ function buildView(state, render) {
       () => changeMode('Delete'),mode === 'Delete'),
     advanced,
   );
-  const project = select([['','Create a project on placement'],...world.projects.map(item => [item.id,item.name])],selectedProject);
+  const project = select([['none','Choose a project'],['','Create a project on placement'],
+    ...world.projects.map(item => [item.id,item.name])],selectedProject ?? 'none');
   project.addEventListener('change',() => {
-    selectedProject = project.value || undefined;
-    if (placement?.start) cancelPlacement();
+    selectedProject = project.value === 'none' ? undefined : project.value;
+    if (placement?.start || placement?.editTarget) cancelPlacement();
     else repaint();
   });
   const kind = mode.toLowerCase();
+  if (mode === 'Edit') {
+    if (placement?.kind !== kind) startPlacement({kind});
+    return [field('Project',project),options,...infrastructureEditor(placement.editTarget)];
+  }
   if (mode === 'Crossover' || mode === 'Delete') {
     if (placement?.kind !== kind) startPlacement({kind,lanes:2});
     return [field('Project',project),options];
   }
   const isStation = mode === 'Station';
   const trackType = select(Object.entries(trackTypes).map(([id,type]) => [id,type.name]),state.trackType);
-  const maxLanes = !isStation && state.advanced && trackType.value === 'standard'
+  const maxLanes = custom ? maximumCustomStationTracks : !isStation && state.advanced && trackType.value === 'standard'
     ? maximumTrackLanes : trackTypes[trackType.value].maxLanes;
   const lanes = integer(Math.min(state.lanes ?? 1,maxLanes),1,maxLanes);
-  const track = select([['standard','Standard'],['narrow','Narrow']],state.advanced && trackType.value === 'standard' ? state.track : 'standard');
+  const track = select([['standard','Standard'],['narrow','Narrow']],advancedSettings && trackType.value === 'standard' ? state.track : 'standard');
   const power = select(Object.entries(powerTypes),state.power);
   const elevation = select([['surface','At grade'],['elevated','Elevated'],['tunnel','Tunnel']],state.elevation);
   const name = input('text',state.name ?? '',{maxlength:60,placeholder:'Optional'});
   const platforms = integer(state.platforms ?? 1,1,maxLanes+1);
   const platformWidth = select([['normal','Normal'],['narrow','Narrow'],['wide','Wide']],state.platformWidth ?? 'normal');
+  const lengthUnit = world.units === 'metric' ? 'm' : 'ft';
+  const metersPerUnit = lengthUnit === 'm' ? 1 : .3048;
+  const stationLength = custom ? integer(Math.round((state.customLength ?? 200)/metersPerUnit),
+    Math.ceil(minimumStationLength/metersPerUnit),Math.floor(maximumStationLength/metersPerUnit)) : null;
+  const stationTurn = custom ? select([[0,'Straight'],...[15,30,45,60,90].flatMap(degrees => [
+    [degrees,`Left ${degrees}°`],[-degrees,`Right ${degrees}°`],
+  ])],state.stationTurn ?? 0) : null;
+  const curveField = custom ? div('',field('Curve',stationTurn)) : null;
   const platformLayout = element('div',{class:'platform-layout',role:'group','aria-label':'Platform layout'});
   const layoutPreset = select([['','Custom']]);
-  const stationName = () => state.advanced ? name.value.trim() : '';
+  const presetField = isStation ? div('',field('Platform preset',layoutPreset)) : null;
+  const stationName = () => advancedSettings ? name.value.trim() : '';
   const placementSettings = () => ({
     kind:mode.toLowerCase(),lanes:Number(lanes.value),track:track.value,power:power.value,elevation:elevation.value,
-    trackType:Number(lanes.value) <= trackTypes[trackType.value].maxLanes ? trackType.value : undefined,
+    trackType:custom || Number(lanes.value) <= trackTypes[trackType.value].maxLanes ? trackType.value : undefined,
     ...(mode === 'Station' ? {name:stationName(),platforms:Number(platforms.value),
       platformSlots:state.platformSlots,platformWidth:platformWidth.value} : {}),
+    ...(custom ? {customLength:Number(stationLength.value)*metersPerUnit,
+      stationTurn:Number(lanes.value) <= 4 ? Number(stationTurn.value) : 0} : {}),
   });
   function updatePlatforms() {
     if (!isStation) return;
     const trackCount = Number(lanes.value);
+    if (curveField) curveField.hidden = trackCount > 4;
+    presetField.hidden = trackCount === 1;
     const limit = trackCount+1;
     platforms.max = limit;
     if (Number(platforms.value)>limit) platforms.value = limit;
@@ -1086,10 +1450,12 @@ function buildView(state, render) {
     const pattern = Array.from({length:limit},(_,slot) =>
       (state.platformSlots.includes(slot) ? 'x' : '') + (slot < trackCount ? 'o' : '')).join('');
     const presets = Object.entries(stationLayouts).filter(([key]) => key.replaceAll('x','').length === trackCount);
-    layoutPreset.replaceChildren(element('option',{value:'',disabled:''},'Custom'),
+    layoutPreset.replaceChildren(layoutPreset.firstElementChild,element('option',{value:'',disabled:''},'Custom'),
       ...presets.map(([key,label]) => element('option',{value:key},label)));
     layoutPreset.value = Object.hasOwn(stationLayouts,pattern) ? pattern : '';
-    platformLayout.style.gridTemplateColumns = `repeat(${trackCount},minmax(.85rem,1fr) .23rem) minmax(.85rem,1fr)`;
+    const platformSize = custom ? '.55rem' : '.85rem';
+    const railSize = custom ? '.15rem' : '.23rem';
+    platformLayout.style.gridTemplateColumns = `repeat(${trackCount},minmax(${platformSize},1fr) ${railSize}) minmax(${platformSize},1fr)`;
     const diagram = [];
     for (let slot = 0; slot < limit; slot++) {
       const selected = state.platformSlots.includes(slot);
@@ -1121,6 +1487,19 @@ function buildView(state, render) {
     state.trackType = trackType.value;
     render();
   });
+  stationLength?.addEventListener('input',() => {
+    if (!stationLength.validity.valid) return;
+    state.customLength = Number(stationLength.value)*metersPerUnit;
+    placement.customLength = state.customLength;
+    clearPreview();
+    repaint();
+  });
+  stationTurn?.addEventListener('change',() => {
+    state.stationTurn = Number(stationTurn.value);
+    placement.stationTurn = state.stationTurn;
+    clearPreview();
+    repaint();
+  });
   updatePlatforms();
   for (const [key,control] of Object.entries({lanes,track,power,elevation,name,platforms,platformWidth})) {
     control.addEventListener('input',() => {
@@ -1128,7 +1507,7 @@ function buildView(state, render) {
       state[key] = control.value;
       if (key === 'lanes' || key === 'platforms') updatePlatforms();
       const settings = placementSettings();
-      const sameTrack = sameTrackType(placement,settings);
+      const sameTrack = sameTrackCharacteristics(placement,settings);
       const sameLanes = placement.lanes === settings.lanes;
       const hadEnd = !!placement.end;
       const start = sameTrack ? placement.start : undefined;
@@ -1143,10 +1522,16 @@ function buildView(state, render) {
         repaint();
       }
       if (!sameTrack || (!sameLanes && (start?.item || hadEnd))) render();
+      else if (custom && key === 'lanes') {
+        const panel = windows.get('Stations').panel;
+        const width = Math.min(toolBounds().width,Math.max(350,settings.lanes*18+48));
+        if (width > panel.offsetWidth) fitToolContent(panel,false,width);
+      }
     });
   }
   const settings = placementSettings();
-  if (placement?.kind !== kind || placement.lanes !== settings.lanes || !sameTrackType(placement,settings)) {
+  if (placement?.kind !== kind || !!placement.customLength !== custom || placement.lanes !== settings.lanes ||
+      !sameTrackCharacteristics(placement,settings)) {
     startPlacement(settings);
   }
   if (mode === 'Station' && placement.name !== stationName()) {
@@ -1158,16 +1543,23 @@ function buildView(state, render) {
   }
   const trackCount = field('Parallel tracks',lanes);
   const end = placement?.end;
-  return [field('Project',project),options,div('fields',
-    isStation ? div('stack',trackCount,field('Platforms',platforms),
-      field('Platform preset',layoutPreset),
-      div('platform-config',small('Platform layout · left to right from start to end'),platformLayout),
-      state.advanced ? field('Platform width',platformWidth) : null) : trackCount,
-    field('Track type',trackType),state.advanced && trackType.value === 'standard' ? field('Track Gauge',track) : null,
+  const diagram = div(custom ? 'platform-config custom-station-diagram' : 'platform-config',
+    small('Platform layout · left to right from start to end'),platformLayout);
+  return [field('Project',project),custom ? null : options,div(custom ? 'fields custom-station-fields' : 'fields',
+    isStation && !custom ? div('stack',trackCount,field('Platforms',platforms),
+      presetField,
+      diagram,
+      advancedSettings ? field('Platform width',platformWidth) : null) : trackCount,
+    custom ? field('Platforms',platforms) : null,
+    custom ? presetField : null,
+    custom ? field('Platform width',platformWidth) : null,
+    custom ? field(`Station length (${lengthUnit})`,stationLength) : null,curveField,
+    field('Track type',trackType),advancedSettings && trackType.value === 'standard' ? field('Track Gauge',track) : null,
     field('Electrification',power),field('Elevation',elevation),
-    isStation && state.advanced ? field('Station name',name) : null),
+    isStation && advancedSettings ? field('Station name',name) : null,
+    custom ? diagram : null),
     endConnectionControls(end),
-    end ? action(`Place ${mode.toLowerCase()}`,() => finishSection(end),{primary:true}) : null];
+    end ? action(`Place ${mode.toLowerCase()}`,() => finishSection(end),{primary:true,placementNotice:true}) : null];
 }
 function projectView(state, render) {
   const name = input('text','',{placeholder:'Project name',maxlength:60});
@@ -1193,8 +1585,13 @@ function projectView(state, render) {
       small(`${item.lanes} track(s) · ${item.elevation}`)),action('Remove',() => removeDraftItem(project,item)))),
     div('row',action('Build project',() => {
       editConstruction(() => {
-        buildProject(world,project.id,{charge:false});
-        selectedProject = world.projects[0]?.id;
+        if (project.items.some(item => item.trackReplacement)) {
+          const next = {...world,stations:world.stations.slice()};
+          buildProject(next,project.id,{charge:false});
+          schedules = compileServices(next);
+          Object.assign(world,next);
+        } else buildProject(world,project.id,{charge:false});
+        selectedProject = undefined;
         state.projectId = null;
       },{built:true});
       refresh('Build');
@@ -1202,8 +1599,8 @@ function projectView(state, render) {
       refresh('Routes');
       render();
       repaint();
-      tell('Project built.');
-    },{primary:true,disabled:!project.items.length}),
+      tell('Project built.',true);
+    },{primary:true,disabled:!project.items.length,placementNotice:true}),
     action('Discard draft',() => {
       if (!state.confirmDiscard) {
         state.confirmDiscard = project.id;
@@ -1229,6 +1626,9 @@ function projectView(state, render) {
     }),
     state.confirmDiscard === project.id ? small('Click Discard draft again to remove it.') : null)];
 }
+function customTrainWidth(carCount) {
+  return Math.min(1280,500 + (carCount - 1) * 180);
+}
 function trainView(state, render) {
   const tab = state.tab ?? 'Catalog';
   const nav = tabs(['Catalog','Custom','Fleet'],tab,value => { state.tab = value; render(); });
@@ -1238,14 +1638,18 @@ function trainView(state, render) {
     tell('Trainset added to your fleet.');
   }
   if (tab === 'Custom') {
-    const draft = state.consist ??= {engine:'diesel-commuter',cars:[{type:'single',seating:'coach'}]};
+    const draft = state.consist ??= {engine:'diesel-commuter',
+      cars:Array.from({length:minimumCustomCars},() => ({type:'single',seating:'coach'}))};
+    const name = input('text',draft.name,{maxlength:60});
+    name.addEventListener('input',() => { draft.name = name.value; });
+    const count = integer(draft.cars.length+1,minimumCustomCars+1,maximumCustomCars+1);
     const engine = select(Object.entries(customEngines).map(([id,model]) => [id,model.name]),draft.engine);
+    engine.classList.add('train-engine-select');
     engine.addEventListener('change',() => { draft.engine = engine.value; render(); });
-    const model = customTrainDetails(draft.engine,draft.cars);
-    const speed = model.dieselSpeed
-      ? `${formatSpeed(model.dieselSpeed,world.units)} diesel · ${formatSpeed(model.speed,world.units)} electric`
-      : formatSpeed(model.speed,world.units);
-    const cars = draft.cars.map((car,index) => {
+    const specs = small('');
+    const engineCar = div('train-car',element('strong',{},'Car 1'),field('Engine',engine));
+    const cars = div('train-consist');
+    function carRow(car,index) {
       const type = select(Object.entries(customCars).map(([id,spec]) => [id,spec.name]),car.type);
       type.addEventListener('change',() => {
         car.type = type.value;
@@ -1254,22 +1658,58 @@ function trainView(state, render) {
       });
       const seating = car.type === 'cafe' ? null : select(Object.entries(seatingClasses),car.seating);
       seating?.addEventListener('change',() => { car.seating = seating.value; });
-      return div('entry',div('stack',field(`Car ${index+1}`,type),seating && field('Class',seating)),
-        action('Remove',() => { draft.cars.splice(index,1); render(); },
-          {label:`Remove car ${index+1}`,disabled:draft.cars.length === 1}));
+      return div('entry train-car',field(`Car ${index+2}`,type),seating && field('Class',seating),
+        action('Remove',() => {
+          draft.cars.splice(index,1);
+          count.value = draft.cars.length+1;
+          count.dispatchEvent(new Event('change',{bubbles:true}));
+        },
+          {label:`Remove car ${index+2}`,disabled:draft.cars.length <= minimumCustomCars}));
+    }
+    function updateCars() {
+      const model = customTrainDetails(draft.engine,draft.cars);
+      const speed = model.dieselSpeed
+        ? `${formatSpeed(model.dieselSpeed,world.units)} diesel · ${formatSpeed(model.speed,world.units)} electric`
+        : formatSpeed(model.speed,world.units);
+      specs.textContent = `${speed} · ${formatLength(model.length,world.units)}`;
+      cars.replaceChildren(engineCar,...draft.cars.map(carRow));
+      addCar.disabled = draft.cars.length >= maximumCustomCars;
+      const panel = cars.closest('.tool');
+      if (panel) {
+        const preferredWidth = customTrainWidth(draft.cars.length);
+        fitToolContent(panel,false,preferredWidth > panel.offsetWidth ? preferredWidth : undefined);
+      }
+    }
+    const addCar = action('Add car',() => {
+      count.value = draft.cars.length + 2;
+      count.dispatchEvent(new Event('change',{bubbles:true}));
     });
-    return [nav,field('Engine',engine),small(`${speed} · ${formatLength(model.length,world.units)}`),...cars,
-      div('row',action('Add car',() => { draft.cars.push({type:'single',seating:'coach'}); render(); },
-        {disabled:draft.cars.length >= maximumCustomCars}),
+    count.addEventListener('change',() => {
+      if (!count.validity.valid) return;
+      const total = count.valueAsNumber - 1;
+      if (total < draft.cars.length) draft.cars.length = total;
+      while (draft.cars.length < total) draft.cars.push({type:'single',seating:'coach'});
+      updateCars();
+    });
+    updateCars();
+    const nameLabel = ['Trainset name ',element('small',{class:'field-optional'},'(optional)')];
+    return [nav,field(nameLabel,name),field('Number of cars',count),specs,cars,
+      div('row',addCar,
       action('Add to fleet',() => {
-        buyCustomTrain(world,draft.engine,draft.cars,{charge:false});
+        if (!count.reportValidity()) return;
+        buyCustomTrain(world,draft.engine,draft.cars,{charge:false,name:draft.name});
         added();
       },{primary:true}))];
   }
   if (tab === 'Fleet') {
     const fleet = world.fleet.map((unit,index) => {
       const model = trainModel(unit);
-      const routes = world.routes.filter(route => Object.values(route.services).some(service => service.unitId === unit.id));
+      const routes = world.routes.filter(route => {
+        const services = Object.values(route.demandServices ? demandServicesFor(route) : route.services);
+        return Object.hasOwn(route,'trainType')
+          ? route.trainType === trainTypeKey(unit) && services.some(service => service.enabled)
+          : services.some(service => service.unitId === unit.id);
+      });
       return div('entry',div('',element('strong',{},`${index+1}. ${model.name}`),
         small(`${unit.cars} cars · ${formatLength(model.length,world.units)} · ${routes.map(route => route.name).join(', ') || 'No route assigned'}`),
         unit.consist && small(unit.consist.map(car => [customCars[car.type].name,seatingClasses[car.seating]].filter(Boolean).join(' · ')).join(', '))));
@@ -1286,17 +1726,32 @@ function trainView(state, render) {
     update();
     const infrastructure = model.types ? model.types.map(type => trackTypes[type].name).join(' / ') : `${model.track} gauge`;
     const power = powerTypes[model.power] ?? model.power ?? (model.id === 'maglev' ? 'Powered guideway' : 'diesel');
+    const purchase = action(world.financesEnabled === true ? 'Buy' : 'Add',() => {
+      if (!cars.reportValidity()) return;
+      buyTrain(world,model.id,cars.valueAsNumber,{charge:world.financesEnabled === true});
+      added();
+    });
+    purchase.classList.add('train-catalog-action');
     return div('entry train-catalog-entry',element('strong',{},model.name),field('Cars',cars,{shiftStep:10}),
-      div('',small(`${infrastructure} · ${power} · ${formatSpeed(model.speed,world.units)}`),length),
-      action('Add',() => {
-        if (!cars.reportValidity()) return;
-        buyTrain(world,model.id,cars.valueAsNumber,{charge:false});
-        added();
-      }));
+      div('',small(`${infrastructure} · ${power} · ${formatSpeed(model.speed,world.units)}`),length),purchase);
   })];
 }
-function stationView() {
-  if (!world.stations.length) return [p('Build a project with stations to see them here.'),action('Open Build',() => openTool('Build'))];
+function stationView(state,render) {
+  if (state.creatingCustom) {
+    const back = action('All stations',() => {
+      state.creatingCustom = false;
+      placement = null;
+      cancelPlacement();
+      render();
+    });
+    return [back,...buildView(state.customStation ??= {},render,true)];
+  }
+  const create = action('Custom station',() => {
+    if (windows.has('Build')) closeTool('Build');
+    state.creatingCustom = true;
+    render();
+  },{primary:true});
+  if (!world.stations.length) return [create,p('Build a project with stations to see them here.'),action('Open Build',() => openTool('Build'))];
   const groups = stationGroups(world);
   const builtByGroup = new Map();
   for (const station of world.stations) {
@@ -1305,26 +1760,39 @@ function stationView() {
     builtByGroup.get(group).push(station);
   }
   function stationRow(station,label) {
-    const serving = world.routes.filter(route => servicePeriods.some(period => {
-      const service = route.services[period.id];
-      return service?.unitId && (service.stops ?? route.stops).includes(station.id);
-    }));
-    const models = new Set(schedules.filter(({route, service}) => (service.stops ?? route.stops).includes(station.id))
-      .map(entry => entry.plan.model.name));
+    const services = schedules.filter(({route,service}) => (service.stops ?? route.stops).includes(station.id));
+    const serving = new Set(services.map(({route}) => route.name));
+    const models = new Set(services.map(entry => entry.plan.model.name));
     return div('entry',div('',element('strong',{},label),
       small(`${station.platforms} platforms · ${formatLength(station.length,world.units)} · ${station.track} gauge`),
-      small(serving.map(route => route.name).join(', ') || 'No routes'),
+      small([...serving].join(', ') || 'No routes'),
       models.size ? small([...models].join(', ')) : null),
-    action('Locate',() => { camera = {center:station.points[0],zoom:.18}; repaint(); }));
+    action('Locate',() => { finishZoom(); camera = {center:station.points[0],zoom:.18}; repaint(); }));
   }
-  return [...builtByGroup].map(([group,stations]) => stations.length === 1 ? stationRow(stations[0],group.name)
+  return [create,...[...builtByGroup].map(([group,stations]) => stations.length === 1 ? stationRow(stations[0],group.name)
     : element('section',{class:'stack'},title(group.name),
-      ...stations.map((station,index) => stationRow(station,`Section ${index+1}`))));
+      ...stations.map((station,index) => stationRow(station,`Section ${index+1}`))))];
 }
-function routeColorField(draft) {
-  const picker = input('color',draft.color,{tabindex:-1,'aria-hidden':'true'});
+function routeColorsKey() {
+  return `route-colors:${world.id}`;
+}
+function storeRouteColors(colors) {
+  localStorage.setItem(routeColorsKey(),JSON.stringify(colors));
+  world.colors = colors;
+}
+function rememberRouteColor(value) {
+  const hex = value.toLowerCase();
+  const colors = world.colors ??= [];
+  if (routeColorPresets.some(([,preset]) => preset === hex) ||
+      colors.some(color => color.toLowerCase() === hex)) return false;
+  storeRouteColors([...colors,hex]);
+  return true;
+}
+function routeColorField(state,updatePreview) {
+  const {draft} = state;
   const savedColors = [...new Set((world.colors ?? []).map(value => value.toLowerCase()))]
-    .filter(value => !routeColorPresets.some(([,hex]) => hex === value));
+    .filter(value => !routeColorPresets.some(([,hex]) => hex === value))
+    .sort();
   function swatch(hex,label) {
     const button = action('',() => choose(hex),{label,title:label});
     button.className = 'route-swatch';
@@ -1332,8 +1800,49 @@ function routeColorField(draft) {
     return button;
   }
   const swatches = routeColorPresets.map(([name,hex]) => swatch(hex,`${name} (${hex.toUpperCase()})`));
-  const saved = savedColors.map(hex => swatch(hex,`Custom color ${hex.toUpperCase()}`));
-  const custom = action('',() => picker.showPicker(),{label:'Custom color',title:'Custom color'});
+  const saved = new Map();
+  const savedPalette = div('route-palette');
+  const savedSection = element('details',{class:'route-custom-colors',open:state.customColorsOpen === false ? null : ''},
+    element('summary',{},small('Custom colors')),savedPalette);
+  function updateSavedColors() {
+    for (const hex of savedColors) {
+      if (saved.has(hex)) continue;
+      const label = `Custom color ${hex.toUpperCase()}`;
+      const button = swatch(hex,label);
+      button.title = `${label} · Right-click for options`;
+      button.addEventListener('contextmenu',event => showRouteColorMenu(event,button,() => {
+        storeRouteColors(world.colors.filter(color => color.toLowerCase() !== hex));
+        savedColors.splice(savedColors.indexOf(hex),1);
+        saved.delete(hex);
+        updateSavedColors();
+        updateSelection();
+        custom.focus({preventScroll:true});
+      }));
+      saved.set(hex,button);
+    }
+    savedPalette.replaceChildren(...savedColors.map(hex => saved.get(hex)));
+    savedSection.hidden = savedColors.length === 0;
+  }
+  savedSection.addEventListener('toggle',() => {
+    if (!savedSection.isConnected) return;
+    state.customColorsOpen = savedSection.open;
+    const panel = savedSection.closest('.tool');
+    if (savedSection.open && !savedSection.hidden && panel) fitToolContent(panel);
+  });
+  const custom = action('',() => {
+    if (!editor.hidden) {
+      closeEditor();
+      return;
+    }
+    setCandidate(draft.color);
+    editor.hidden = false;
+    custom.setAttribute('aria-expanded','true');
+    const panel = editor.closest('.tool');
+    if (panel) fitToolContent(panel);
+    hexInput.focus();
+  },{label:'Custom color',title:'Custom color'});
+  custom.setAttribute('aria-expanded','false');
+  custom.setAttribute('aria-controls','route-custom-picker');
   custom.className = 'route-custom-color';
   const svgNamespace = 'http://www.w3.org/2000/svg';
   const icon = document.createElementNS(svgNamespace,'svg');
@@ -1348,21 +1857,71 @@ function routeColorField(draft) {
     const selected = draft.color.toLowerCase();
     const presetIndex = routeColorPresets.findIndex(([,hex]) => hex === selected);
     swatches.forEach((button,index) => button.setAttribute('aria-pressed',index === presetIndex));
-    saved.forEach((button,index) => button.setAttribute('aria-pressed',savedColors[index] === selected));
+    saved.forEach((button,hex) => button.setAttribute('aria-pressed',hex === selected));
     custom.setAttribute('aria-pressed',presetIndex === -1 && !savedColors.includes(selected));
     custom.title = presetIndex === -1 ? `Custom color (${selected.toUpperCase()})` : 'Custom color';
   }
   function choose(value) {
     draft.color = value;
-    picker.value = value;
     updateSelection();
+    updatePreview();
   }
-  picker.addEventListener('input',() => choose(picker.value));
+  const hexInput = input('text','',{maxlength:7,spellcheck:'false',autocomplete:'off',class:'route-color-hex'});
+  const sample = element('span',{class:'route-color-sample','aria-hidden':'true'});
+  const channelNames = ['Red','Green','Blue'];
+  const channels = channelNames.map(() => input('range',0,{min:0,max:255}));
+  function readHex() {
+    const value = hexInput.value.trim().replace(/^#/,'');
+    return /^[0-9a-f]{6}$/i.test(value) ? '#' + value.toLowerCase() : null;
+  }
+  function setCandidate(hex,normalize = true) {
+    if (normalize) hexInput.value = hex.toUpperCase();
+    channels.forEach((channel,index) => { channel.value = parseInt(hex.slice(index*2+1,index*2+3),16); });
+    sample.style.backgroundColor = hex;
+    ok.disabled = false;
+  }
+  function closeEditor() {
+    editor.hidden = true;
+    custom.setAttribute('aria-expanded','false');
+    custom.focus();
+  }
+  const ok = action('OK',() => {
+    const hex = readHex();
+    if (!hex) return;
+    if (rememberRouteColor(hex)) {
+      savedColors.push(hex);
+      savedColors.sort();
+      updateSavedColors();
+    }
+    choose(hex);
+    closeEditor();
+    const panel = savedSection.closest('.tool');
+    if (savedSection.open && panel) fitToolContent(panel);
+  },{primary:true});
+  const editor = element('fieldset',{class:'route-color-picker',id:'route-custom-picker',hidden:''},
+    element('legend',{},'Custom color'),
+    div('route-color-picker-controls',div('row',field('Hex code',hexInput),sample),
+      ...channels.map((channel,index) => field(channelNames[index],channel)),
+      div('row',action('Cancel',closeEditor),ok)));
+  hexInput.addEventListener('input',() => {
+    const hex = readHex();
+    if (hex) setCandidate(hex,false);
+    else ok.disabled = true;
+  });
+  for (const channel of channels) channel.addEventListener('input',() => {
+    setCandidate('#' + channels.map(control => Number(control.value).toString(16).padStart(2,'0')).join(''));
+  });
+  editor.addEventListener('keydown',event => {
+    if (event.key === 'Escape' || (event.key === 'Enter' && event.target === hexInput)) {
+      event.preventDefault();
+      if (event.key === 'Escape') closeEditor();
+      else ok.click();
+    }
+  });
+  updateSavedColors();
   updateSelection();
   return element('fieldset',{class:'route-color-field'},element('legend',{},'Route color'),
-    div('route-palette',swatches,div('route-custom-slot',custom,picker)),
-    saved.length ? element('div',{class:'route-custom-colors',role:'group','aria-label':'Custom colors'},
-      small('Custom colors'),div('route-palette',saved)) : null);
+    div('route-palette',swatches,custom),savedSection,editor);
 }
 function branchGroupFields(state,render) {
   const {draft} = state;
@@ -1382,7 +1941,26 @@ function branchGroupFields(state,render) {
   name.addEventListener('input',() => { draft.group = name.value; });
   return [field('Branch group',group),state.creatingGroup ? field('Branch group name',name) : null];
 }
+function routeSymbolCanvas(route,className,label) {
+  const symbolSize = 52;
+  const canvas = element('canvas',{class:className,width:symbolSize,height:symbolSize,
+    role:label ? 'img' : null,'aria-label':label,'aria-hidden':label ? null : 'true'});
+  const context = canvas.getContext('2d');
+  function redraw() {
+    const pixels = Math.round(canvas.getBoundingClientRect().width * window.devicePixelRatio);
+    if (pixels > 0 && canvas.width !== pixels) canvas.width = canvas.height = pixels;
+    context.resetTransform();
+    context.clearRect(0,0,canvas.width,canvas.height);
+    const scale = canvas.width/symbolSize;
+    context.scale(scale,scale);
+    drawRouteSymbol(context,route,symbolSize/2,symbolSize/2,{outlineText:false,textSize:14});
+  }
+  requestAnimationFrame(redraw);
+  return {canvas,redraw};
+}
+
 function routeView(state, render) {
+  hideRouteColorMenu();
   if (!state.draft) {
     return [action('Create route',() => {
       state.draft = {id:crypto.randomUUID(),name:'',color:'#69ddb2',letter:'',shape:'Circle',type:'Regional',
@@ -1391,20 +1969,27 @@ function routeView(state, render) {
       state.tab = 'Identity';
       render();
     },{primary:true}),
-    ...world.routes.map(route => div('entry',div('',element('strong',{},`${route.letter ? route.letter+' · ' : ''}${route.name}`),
-      small([route.type,route.group,`${route.stops.length} stops`].filter(Boolean).join(' · '))),
-      action('Manage',() => {
-        state.draft = structuredClone(route);
-        state.creatingGroup = false;
-        state.tab = 'Stops';
-        render();
-      })))];
+    ...world.routes.map(route => {
+      const label = route.letter ? `Route symbol ${route.letter}` : null;
+      const {canvas} = routeSymbolCanvas(route,'route-list-symbol',label);
+      return div('entry',div('route-list-identity',canvas,div('',element('strong',{},route.name),
+        small([route.type,route.group,`${route.stops.length} stops`].filter(Boolean).join(' · ')))),
+        action('Manage',() => {
+          state.draft = structuredClone(route);
+          state.creatingGroup = false;
+          state.tab = 'Stops';
+          render();
+        }));
+    })];
   }
   const draft = state.draft;
   draft.offset ??= 0;
   const tab = state.tab ?? 'Identity';
   const back = action('All routes',() => { state.draft = null; render(); });
   const nav = tabs(['Identity','Stops','Service'],tab,value => { state.tab = value; render(); });
+  const routeTitle = title(draft.name?.trim() || 'New route');
+  const {canvas:headerIcon,redraw:redrawHeader} = routeSymbolCanvas(draft,'route-header-symbol');
+  const heading = [div('route-editor-top',div('route-editor-heading',headerIcon,routeTitle),back),nav];
   const finish = action('Save route',() => {
     const invalid = windows.get('Routes')?.panel.querySelector('input[type=number]:invalid');
     if (invalid && !invalid.reportValidity()) return;
@@ -1422,10 +2007,6 @@ function routeView(state, render) {
     const next = {...world,routes:[...world.routes.filter(item => item.id !== route.id),route]};
     schedules = compileServices(next);
     world.routes = next.routes;
-    const color = route.color.toLowerCase();
-    const savedColors = world.colors ??= [];
-    if (!routeColorPresets.some(([,hex]) => hex === color) &&
-        !savedColors.some(value => value.toLowerCase() === color)) savedColors.push(color);
     state.draft = null;
     repaint();
     refresh('Stations');
@@ -1436,14 +2017,46 @@ function routeView(state, render) {
   if (tab === 'Identity') {
     const name = input('text',draft.name,{maxlength:60});
     const letter = input('text',draft.letter,{maxlength:4});
-    const shape = select(['Circle','Square','Diamond'],draft.shape);
+    const {canvas:preview,redraw:redrawPreview} = routeSymbolCanvas(draft,'route-symbol-preview','Route symbol preview');
+    function updatePreview() {
+      redrawPreview();
+      redrawHeader();
+    }
+    const shapeButtons = ['Circle','Hollow Circle','Square','Rounded Square','Diamond'].map(shape => {
+      const button = action('',() => {
+        draft.shape = shape;
+        for (const choice of shapeButtons) choice.setAttribute('aria-pressed',choice === button);
+        updatePreview();
+      },{label:shape,title:shape,active:draft.shape === shape});
+      button.dataset.shape = shape;
+      return button;
+    });
+    const shapes = element('fieldset',{class:'route-symbol-field'},element('legend',{},'Symbol shape'),
+      div('route-symbol-options',shapeButtons));
+    const textColorButtons = ['white','black'].map(color => {
+      const label = color === 'white' ? 'White text' : 'Black text';
+      const button = action('A',() => {
+        draft.textColor = color;
+        for (const choice of textColorButtons) choice.setAttribute('aria-pressed',choice === button);
+        updatePreview();
+      },{label,title:label,active:(draft.textColor ?? 'white') === color});
+      button.dataset.textColor = color;
+      return button;
+    });
+    const textColors = element('fieldset',{class:'route-symbol-field'},element('legend',{},'Text color'),
+      div('route-text-color-options',textColorButtons));
     const type = select(['Regional','Intercity','Heavy Metro','Light Rail'],draft.type);
     const offset = integer(draft.offset,0,359);
-    for (const [key,control] of Object.entries({name,letter,shape,type,offset})) {
+    for (const [key,control] of Object.entries({name,letter,type,offset})) {
       control.addEventListener('input',() => { draft[key] = key === 'offset' ? control.valueAsNumber : control.value; });
     }
-    return [back,nav,div('fields',field('Route name',name),field('Symbol text',letter),field('Symbol shape',shape),
-      field('Service type',type),routeColorField(draft),
+    name.addEventListener('input',() => { routeTitle.textContent = draft.name.trim() || 'New route'; });
+    letter.addEventListener('input',updatePreview);
+    const symbolText = field(['Symbol text ',element('small',{class:'field-optional'},'(optional)')],letter);
+    const previewField = div('route-preview-field',element('span',{},'Preview'),preview);
+    return [...heading,div('fields',div('route-name-fields',field('Route name',name),symbolText,previewField),
+      div('route-symbol-settings',shapes,textColors,field('Service type',type)),
+      routeColorField(state,updatePreview),
       ...branchGroupFields(state,render),field('Departure offset (min)',offset)),finish];
   }
   if (tab === 'Stops') {
@@ -1453,28 +2066,143 @@ function routeView(state, render) {
       control.addEventListener('input',() => { draft[key] = control.value ? control.valueAsNumber : null; });
       return field(label,control);
     };
-    return [back,nav,...stopEditor(draft.stops,render),
+    return [...heading,...stopEditor(draft.stops,render),
       toggle('Loop route',draft.loop,value => { draft.loop = value; render(); }),
       !draft.loop && draft.stops.length ? div('fields',platform(draft.stops[0],'firstPlatform','First terminus'),
         platform(draft.stops.at(-1),'lastPlatform','Last terminus')) : null,finish];
   }
-  const periodSelect = select(servicePeriods.map(period => [period.id,period.name]),state.period ?? 'morning');
-  periodSelect.addEventListener('change',() => { state.period = periodSelect.value; render(); });
-  const service = draft.services[periodSelect.value] ??= {unitId:'',interval:15};
-  const units = [['','No service'],...world.fleet.map((unit,index) => {
-    const model = trainModel(unit);
-    return [unit.id,`${index+1}. ${model.name}, ${unit.cars} cars`];
-  })];
-  const train = select(units,service.unitId);
-  const interval = integer(service.interval,1,360);
-  train.addEventListener('change',() => { service.unitId = train.value; });
-  interval.addEventListener('input',() => { service.interval = interval.valueAsNumber; });
-  return [back,nav,field('Operating period',periodSelect),div('fields',field('Trainset',train),field('Interval (min)',interval)),
+  return [...heading,...routeServiceView(state,draft,render),finish];
+}
+
+function routeServiceView(state,draft,render) {
+  if (!draft.demandServices?.moderate) draft.demandServices = demandServicesFor(draft);
+  const assignments = draft.demandServices;
+  const types = fleetTrainTypes(world.fleet);
+  if (!Object.hasOwn(draft,'trainType')) {
+    const fleet = new Map(world.fleet.map(unit => [unit.id,unit]));
+    const first = Object.values(assignments).map(service => fleet.get(service.unitId)).find(Boolean);
+    draft.trainType = first ? trainTypeKey(first) : '';
+    for (const service of Object.values(assignments)) {
+      const unit = fleet.get(service.unitId);
+      service.enabled = !!unit;
+      if (unit && trainTypeKey(unit) === draft.trainType && unit.modelId !== 'custom') service.cars ??= unit.cars;
+      else delete service.cars;
+      delete service.unitId;
+    }
+  }
+  const catalogTypes = catalog.filter(model => types.has(model.id)).map(model => [model.id,model.name]);
+  const train = select([['','No train type'],...catalogTypes]);
+  const customTypes = [...types].filter(([,unit]) => unit.modelId === 'custom');
+  if (customTypes.length) {
+    train.append(element('optgroup',{label:'Custom'},customTypes.map(([key,unit]) => {
+      const consist = unit.consist.map(car =>
+        [customCars[car.type].name,seatingClasses[car.seating]].filter(Boolean).join(' ')).join(', ');
+      return element('option',{value:key},`${customTrainDetails(unit.engine,unit.consist).name} · ${consist}`);
+    })));
+  }
+  train.value = types.has(draft.trainType) ? draft.trainType : '';
+  train.classList.add('route-train-type');
+  train.addEventListener('change',() => {
+    if (draft.trainType === train.value) return;
+    if (!draft.trainType && train.value && !Object.values(assignments).some(service => service.enabled)) {
+      assignments.peak.enabled = true;
+    }
+    draft.trainType = train.value;
+    for (const service of Object.values(assignments)) delete service.cars;
+    render();
+    document.querySelector('.route-train-type')?.focus();
+  });
+  const unit = types.get(draft.trainType);
+  const model = unit && catalog.find(item => item.id === unit.modelId);
+  const carStep = model && routeCatalogCarSteps.get(model.id);
+  const buyTrains = action('Buy trains',() => {
+    openTool('Trains');
+    const trains = windows.get('Trains');
+    if (!trains || (trains.state.tab ?? 'Catalog') === 'Catalog') return;
+    trains.state.tab = 'Catalog';
+    trains.render();
+  });
+  const countMode = world.serviceAssignmentMode === 'trains';
+  const time = minute => `${String(Math.floor(minute/60)).padStart(2,'0')}:${String(minute%60).padStart(2,'0')}`;
+  const timeline = demandLevels.flatMap(level => level.windows.flatMap(([start,end]) =>
+    (end > start ? [[start,end]] : [[start,1440],[0,end]]).map(([from,to]) => ({level,from,to}))))
+    .sort((a,b) => a.from-b.from);
+  const chart = element('div',{class:'route-demand-chart',role:'img','aria-label':'24-hour demand profile'},
+    timeline.map(({level,from,to}) => {
+      const bar = element('span',{'data-demand':level.id,title:`${level.name} · ${time(from)}–${time(to)}`});
+      bar.style.flexGrow = to-from;
+      return bar;
+    }));
+  const axis = div('route-demand-axis',...[0,360,720,1080,1440].map(minute => small(time(minute))));
+  const help = div('route-demand-help',
+    small('Demand uses the game clock. Train counts set how many trains circulate at once. Intervals set the time between departures.'),
+    div('route-demand-graph',chart,axis),
+    ...demandLevels.map(level => element('small',{class:'route-demand-legend','data-demand':level.id},
+      `${level.name} · ${level.windows.map(([start,end]) => `${time(start)}–${time(end)}`).join(', ')}`)));
+  help.hidden = !state.showDemandInfo;
+  const helpRow = element('tr',{},element('td',{colspan:3},help));
+  helpRow.hidden = help.hidden;
+  const info = action(element('span',{'aria-hidden':'true'},'i'),() => {
+    state.showDemandInfo = help.hidden;
+    help.hidden = !state.showDemandInfo;
+    helpRow.hidden = help.hidden;
+    info.setAttribute('aria-expanded',state.showDemandInfo);
+    if (state.showDemandInfo) {
+      const panel = help.closest('.tool');
+      if (panel) fitToolContent(panel);
+    }
+  },{label:'Demand schedule information',title:'Demand schedule information'});
+  info.classList.add('info-button');
+  info.setAttribute('aria-expanded',!help.hidden);
+  const heading = countMode ? 'Trains in operation' : 'Interval (min)';
+  const rows = demandLevels.map(level => {
+    const service = assignments[level.id];
+    const demand = toggle(level.name,!!service.enabled,value => { service.enabled = value; });
+    demand.classList.add('route-demand-name');
+    const amountLabel = `${level.name} ${countMode ? 'train count' : 'interval'}`;
+    const amount = countMode
+      ? integer(service.trainCount ?? (service.enabled ? 1 : 0),0,maximumServiceTrains,{'aria-label':amountLabel})
+      : integer(service.interval,1,360,{'aria-label':amountLabel});
+    amount.addEventListener('input',() => {
+      if (amount.validity.valid) service[countMode ? 'trainCount' : 'interval'] = amount.valueAsNumber;
+    });
+    demand.firstElementChild.addEventListener('change',() => {
+      if (countMode && service.trainCount == null) {
+        amount.value = service.enabled ? 1 : 0;
+        amount.dispatchEvent(new Event('change',{bubbles:true}));
+      }
+    });
+    let cars = String(unit?.cars ?? '—');
+    if (carStep) {
+      const label = `${level.name} cars per train`;
+      const current = service.cars ?? unit.cars;
+      const value = model.minCars + Math.floor((current-model.minCars)/carStep)*carStep;
+      const count = integer(value,model.minCars,maximumCatalogCars,{'aria-label':label,step:carStep});
+      count.addEventListener('input',() => {
+        if (count.validity.valid) service.cars = count.valueAsNumber;
+      });
+      cars = field(label,count);
+    }
+    return element('tr',{},element('th',{scope:'row'},demand),
+      element('td',{},field(amountLabel,amount)),element('td',{},cars));
+  });
+  const table = element('table',{class:'route-service-table'},element('thead',{},element('tr',{},
+    element('th',{scope:'col'},div('route-demand-heading',element('span',{},'Demand'),info)),
+    element('th',{scope:'col'},heading),element('th',{scope:'col'},'Cars per train'))),
+    element('tbody',{},helpRow,rows));
+  const periodSelect = select(demandLevels.map(level => [level.id,level.name]),
+    Object.hasOwn(assignments,state.periodDemand) ? state.periodDemand : 'peak');
+  periodSelect.addEventListener('change',() => { state.periodDemand = periodSelect.value; render(); });
+  const service = assignments[periodSelect.value];
+  const stopOptions = element('details',{class:'route-service-stops',open:state.serviceStopsOpen ? '' : null},
+    element('summary',{},'Period-specific stops'),div('stack',field('Demand level',periodSelect),
     toggle('Use different stops for this period',!!service.stops,checked => {
       if (checked) service.stops = [...draft.stops];
       else delete service.stops;
       render();
-    }),...(service.stops ? stopEditor(service.stops,render) : []),finish];
+    }),...(service.stops ? stopEditor(service.stops,render) : [])));
+  stopOptions.addEventListener('toggle',() => { if (stopOptions.isConnected) state.serviceStopsOpen = stopOptions.open; });
+  return [field('Train type',train),div('row',buyTrains),table,stopOptions];
 }
 function stopEditor(stops, render) {
   const remaining = world.stations.filter(station => !stops.includes(station.id));
@@ -1526,12 +2254,43 @@ function settingsView(state, render) {
     world.theme = appearance.value;
     document.documentElement.dataset.theme = appearance.value;
   });
+  function updateKeyLayout() {
+    const height = viewport.clientHeight;
+    updateTrackKey();
+    if (viewport.clientHeight !== height) reflowTools();
+    queueRepaint();
+  }
+  const trackKey = switchToggle('Track key',world.trackKeyVisible !== false,value => {
+    world.trackKeyVisible = value;
+    updateKeyLayout();
+  });
+  const trackKeyPlacement = select([['bar','Bottom bar'],['map','Bottom-right map box']],world.trackKeyPlacement ?? 'bar');
+  trackKeyPlacement.addEventListener('change',() => {
+    world.trackKeyPlacement = trackKeyPlacement.value;
+    updateKeyLayout();
+  });
   async function readSnapshots() {
     state.snapshots = await Promise.all(['auto','previous'].map(async type => ({type,snapshot:await saves.load(slot,type)})));
     if (world) render();
   }
   const finances = switchToggle('Finances',world.financesEnabled === true,value => {
     world.financesEnabled = value;
+    refresh('Trains');
+  });
+  const assignment = select([['interval','Interval'],['trains','Trains in operation']],world.serviceAssignmentMode ?? 'interval');
+  assignment.addEventListener('change',() => {
+    const next = {...world,serviceAssignmentMode:assignment.value};
+    try {
+      schedules = compileServices(next);
+    } catch (error) {
+      assignment.value = world.serviceAssignmentMode ?? 'interval';
+      tell(error.message);
+      return;
+    }
+    world.serviceAssignmentMode = assignment.value;
+    refresh('Routes');
+    refresh('Stations');
+    repaint();
   });
   const units = switchToggle('',world.units !== 'metric',value => {
     world.units = value ? 'imperial' : 'metric';
@@ -1542,8 +2301,9 @@ function settingsView(state, render) {
   units.firstElementChild.setAttribute('aria-label','Use imperial units');
   units.prepend(element('span',{},'Metric'));
   units.append(element('span',{},'Imperial'));
-  return [field('Appearance',appearance),units,div('settings-option',finances,
-    small('Finance features will be available in a future update.')),action('Save game',async () => {
+  return [field('Appearance',appearance),units,field('Train assignment',assignment),trackKey,
+    field('Track key position',trackKeyPlacement),div('settings-option',finances,
+    small('Catalog train purchases use your budget when enabled.')),action('Save game',async () => {
     await saves.save(slot,world);
     tell('Game saved.');
   },{primary:true}),action('Create autosave now',async () => {

@@ -5,8 +5,7 @@ import places from './basemap/geo-places-index.js';
 const {bundle,tileZoom} = geographyLayers.places;
 const worldEdge = mercator({lat:0,lon:180}).x;
 const tileWidth = 2*worldEdge/2**tileZoom;
-const placeRadius = 25000;
-const neighborhoodRadius = 4000;
+const placeRadius = 500;
 
 function nearbyTileIds(point) {
   if (Math.abs(point.lat) > 85) return [];
@@ -34,12 +33,11 @@ export async function stationAreaName(point,readTile) {
   let bestScore = Infinity;
   for (const tile of tiles) {
     if (tile.status !== 'fulfilled') continue;
-    for (const [name,lon,lat,,type] of tile.value) {
+    for (const [name,lon,lat,population,type] of tile.value) {
       const separation = distance(point,{lat,lon});
-      const neighborhood = type === 'neighborhood';
-      if (!name || separation > (neighborhood ? neighborhoodRadius : placeRadius)) continue;
-      // Prefer a neighborhood over a similarly close town or city.
-      const score = neighborhood ? separation : separation+1500;
+      if (!name || separation > placeRadius) continue;
+      // A city center can share a label point with a more specific nearby neighborhood.
+      const score = separation + (type === 'place' && population >= 35000 ? 350 : 0);
       if (score >= bestScore) continue;
       bestScore = score;
       closest = name;

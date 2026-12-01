@@ -1,5 +1,5 @@
 import { createProjection, mercator, parallelTrackPaths, stationPlatformBlocks, trackSpacing, tracksWithStationApproaches } from './geometry.js';
-import { cities, stationCenter } from './railway.js';
+import { cities, endpoint, normalizedPower, stationCenter } from './railway.js';
 import { stationGroups } from './station-groups.js';
 import { basemapRevision, drawBasemap, drawNationalBorders, drawNationalMap } from './basemap.js';
 import { mapLayerEnabled, placeLabelStyle } from './geography-layers.js';
@@ -12,6 +12,12 @@ export const layerOptions = {
   states:'State borders', counties:'County borders', zips:'ZIP Code areas', landUse:'Land-use colors',
 };
 const gridSteps = [.0002,.0005,.001,.002,.005,.01,.02,.05,.1,.2,.5,1,2];
+export const railPowerStyles = {
+  none:{color:'#c4ced5',label:'No power'},
+  'third rail':{color:'#71dbc7',label:'3R'},
+  'low-voltage':{color:'#efbb70',label:'LV'},
+  'high-voltage':{color:'#c1a0ef',label:'HV'},
+};
 const metersPerDegree = mercator({lat:0,lon:1}).x;
 const basemapLayers = ['states','counties','zips','landUse','water','terrain','roads','buildings','green','cities'];
 const backgrounds = new WeakMap();
@@ -205,6 +211,47 @@ function drawGeographyLabels(ctx,projection,width,height,zoom,labels,showCities)
   return occupied;
 }
 
+export function drawRouteSymbol(ctx,route,x,y,{width = Infinity,height = Infinity,outlineText = true,textSize = 11} = {}) {
+  const letter = route.letter ?? '';
+  const rounded = ['Circle','Hollow Circle','Rounded Square'].includes(route.shape);
+  const radius = (letter.length > 2 ? 17 : 11) * (rounded ? 13 / 12 : 1);
+  const extent = route.shape === 'Diamond' ? radius * Math.SQRT2 : radius;
+  if (x+extent < 0 || x-extent > width || y+extent < 0 || y-extent > height) return;
+  ctx.beginPath();
+  if (route.shape === 'Square') ctx.rect(x - radius, y - radius, radius * 2, radius * 2);
+  else if (route.shape === 'Rounded Square') ctx.roundRect(x - radius, y - radius, radius * 2, radius * 2, radius / 2);
+  else if (route.shape === 'Diamond') {
+    ctx.moveTo(x, y - extent);
+    ctx.lineTo(x + extent, y);
+    ctx.lineTo(x, y + extent);
+    ctx.lineTo(x - extent, y);
+    ctx.closePath();
+  } else if (route.shape === 'Hollow Circle') {
+    ctx.arc(x, y, radius - 1.25, 0, Math.PI * 2);
+  } else ctx.arc(x, y, radius, 0, Math.PI * 2);
+  if (route.shape === 'Hollow Circle') {
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = route.color;
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = route.color;
+    ctx.fill();
+  }
+  ctx.font = `bold ${textSize}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const blackText = route.textColor === 'black';
+  if (outlineText) {
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = blackText ? '#fff' : '#031926';
+    ctx.strokeText(letter, x, y);
+  }
+  ctx.fillStyle = blackText ? '#000' : '#fff';
+  ctx.fillText(letter, x, y);
+  ctx.textAlign = 'start';
+  ctx.textBaseline = 'alphabetic';
+}
+
 export function drawMap(canvas, camera, world, options = {}) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -219,30 +266,57 @@ export function drawMap(canvas, camera, world, options = {}) {
   if (!pixelsWide || !pixelsHigh) return projection;
   const {project} = projection;
   const layers = world?.layers ?? {};
+  const padding = world ? Math.round(Math.min(160,width/4,height/4)*dpi) : 0;
+  const renderWidth = width+2*padding/dpi;
+  const renderHeight = height+2*padding/dpi;
+  const surfaceWidth = pixelsWide+2*padding;
+  const surfaceHeight = pixelsHigh+2*padding;
   let background = backgrounds.get(canvas);
   if (!background) {
-    background = {canvas:new OffscreenCanvas(pixelsWide,pixelsHigh),labels:new OffscreenCanvas(pixelsWide,pixelsHigh)};
+    background = {canvas:new OffscreenCanvas(surfaceWidth,surfaceHeight),labels:new OffscreenCanvas(surfaceWidth,surfaceHeight)};
     backgrounds.set(canvas,background);
   }
-  const signature = [width,height,dpi,camera.center.lat,camera.center.lon,camera.zoom,
-    !!world,!!options.picker,basemapRevision,...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
-  if (background.signature !== signature) {
+  const config = [width,height,dpi,!!world,!!options.picker,
+    ...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
+  const center = mercator(camera.center);
+  const signature = `${config}/${camera.zoom}/${camera.center.lat}/${camera.center.lon}/${basemapRevision}`;
+  const shiftX = (background.center?.x-center.x)*camera.zoom*dpi;
+  const shiftY = (center.y-background.center?.y)*camera.zoom*dpi;
+  const ratio = camera.zoom/background.zoom;
+  const cachedX = (pixelsWide-surfaceWidth*ratio)/2+shiftX;
+  const cachedY = (pixelsHigh-surfaceHeight*ratio)/2+shiftY;
+  // Slide or scale the cached layers while they still cover the entire viewport.
+  const reuse = background.config === config &&
+    ((options.dragging && ratio === 1) || (options.zooming && ratio >= .8 && ratio <= 1.5)) &&
+    cachedX <= 0 && cachedY <= 0 && cachedX+surfaceWidth*ratio >= pixelsWide &&
+    cachedY+surfaceHeight*ratio >= pixelsHigh;
+  if (!reuse && background.signature !== signature) {
     const contexts = [background.canvas,background.labels].map(surface => {
-      if (surface.width !== pixelsWide) surface.width = pixelsWide;
-      if (surface.height !== pixelsHigh) surface.height = pixelsHigh;
+      if (surface.width !== surfaceWidth) surface.width = surfaceWidth;
+      if (surface.height !== surfaceHeight) surface.height = surfaceHeight;
       const context = surface.getContext('2d');
       context.setTransform(1,0,0,1,0,0);
-      context.clearRect(0,0,pixelsWide,pixelsHigh);
+      context.clearRect(0,0,surfaceWidth,surfaceHeight);
       context.setTransform(dpi,0,0,dpi,0,0);
       return context;
     });
-    drawBackground(...contexts,camera,projection,width,height,layers,world,options);
+    const backgroundProjection = createProjection(camera.center,camera.zoom,renderWidth,renderHeight);
+    drawBackground(...contexts,camera,backgroundProjection,renderWidth,renderHeight,layers,world,options);
     background.signature = signature;
+    background.config = config;
+    background.center = center;
+    background.zoom = camera.zoom;
+  }
+  const backgroundX = reuse ? cachedX : -padding;
+  const backgroundY = reuse ? cachedY : -padding;
+  function composite(surface) {
+    if (reuse && ratio !== 1) ctx.drawImage(surface,backgroundX,backgroundY,surfaceWidth*ratio,surfaceHeight*ratio);
+    else ctx.drawImage(surface,backgroundX,backgroundY);
   }
   const ctx = canvas.getContext('2d');
   ctx.setTransform(1,0,0,1,0,0);
   ctx.clearRect(0,0,pixelsWide,pixelsHigh);
-  ctx.drawImage(background.canvas,0,0);
+  composite(background.canvas);
   ctx.setTransform(dpi,0,0,dpi,0,0);
   if (!world) {
     drawLabels();
@@ -250,7 +324,7 @@ export function drawMap(canvas, camera, world, options = {}) {
   }
   function drawLabels() {
     ctx.setTransform(1,0,0,1,0,0);
-    ctx.drawImage(background.labels,0,0);
+    composite(background.labels);
     ctx.setTransform(dpi,0,0,dpi,0,0);
   }
   const {mark} = drawingTools(ctx,project,width,height);
@@ -272,11 +346,24 @@ export function drawMap(canvas, camera, world, options = {}) {
   ],pending);
   const trackWeight = 1.5;
   const backingWeight = Math.max(5,(trackSpacing + 1.5)*localZoom + trackWeight);
-  function visibleTrackPaths(items) {
-    return items.flatMap(item => {
-      const paths = spacing < 1.3 ? [item.points] : parallelTrackPaths(item);
-      return paths.filter(points => backingWeight > margin || pathVisible(points));
-    });
+  function visibleTrackPaths(item) {
+    const paths = spacing < 1.3 ? [item.points] : parallelTrackPaths(item);
+    return paths.filter(points => backingWeight > margin || pathVisible(points));
+  }
+  function trackStyle(item) {
+    return {elevation:item.elevation ?? 'surface',color:railPowerStyles[normalizedPower(item.power)]?.color ?? '#ffffff'};
+  }
+  function styledTrackPaths(items) {
+    const groups = new Map();
+    for (const item of items) {
+      const paths = visibleTrackPaths(item);
+      if (!paths.length) continue;
+      const style = trackStyle(item);
+      const key = `${style.elevation}/${style.color}`;
+      if (!groups.has(key)) groups.set(key,{style,paths:[]});
+      groups.get(key).paths.push(...paths);
+    }
+    return [...groups.values()].map(({style,paths}) => ({style,path:trackPath(paths)}));
   }
   const pathTransform = new DOMMatrix([camera.zoom,0,0,camera.zoom,0,0]);
   function trackPath(paths) {
@@ -295,16 +382,23 @@ export function drawMap(canvas, camera, world, options = {}) {
     context.lineWidth = weight;
     context.stroke(path);
   }
+  function strokeRail(context,path,style,backing,weight) {
+    context.setLineDash(style.elevation === 'tunnel' ? [5,4] : []);
+    if (backing) {
+      if (style.elevation === 'elevated') strokeTracks(context,path,'#9aaab5',backingWeight+2.5);
+      strokeTracks(context,path,'#18212b',backingWeight);
+    } else strokeTracks(context,path,style.color,weight);
+    context.setLineDash([]);
+  }
   function line(points,color,weight) {
     strokeTracks(ctx,trackPath([points]),color,weight);
   }
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  const activePaths = visibleTrackPaths(tracks);
-  const activePath = activePaths.length ? trackPath(activePaths) : null;
-  if (activePath) strokeTracks(ctx,activePath,'#18212b',backingWeight);
-  const inactivePaths = visibleTrackPaths((options.inactiveDrafts ?? []).filter(item => item.kind === 'track'));
+  const activePaths = styledTrackPaths(tracks);
+  for (const {path,style} of activePaths) strokeRail(ctx,path,style,true);
+  const inactivePaths = styledTrackPaths((options.inactiveDrafts ?? []).filter(item => item.kind === 'track'));
   if (inactivePaths.length) {
     let layer = inactiveTrackLayers.get(canvas);
     if (!layer) {
@@ -319,9 +413,8 @@ export function drawMap(canvas, camera, world, options = {}) {
     dimmed.setTransform(dpi,0,0,dpi,0,0);
     dimmed.lineCap = 'round';
     dimmed.lineJoin = 'round';
-    const path = trackPath(inactivePaths);
-    strokeTracks(dimmed,path,'#18212b',backingWeight);
-    strokeTracks(dimmed,path,'#ffffff',trackWeight);
+    for (const {path,style} of inactivePaths) strokeRail(dimmed,path,style,true);
+    for (const {path,style} of inactivePaths) strokeRail(dimmed,path,style,false,trackWeight);
     // Fade the finished layer once so overlapping rails and section ends stay uniform.
     ctx.globalAlpha = .35;
     ctx.setTransform(1,0,0,1,0,0);
@@ -329,7 +422,7 @@ export function drawMap(canvas, camera, world, options = {}) {
     ctx.setTransform(dpi,0,0,dpi,0,0);
     ctx.globalAlpha = 1;
   }
-  if (activePath) strokeTracks(ctx,activePath,'#ffffff',trackWeight);
+  for (const {path,style} of activePaths) strokeRail(ctx,path,style,false,trackWeight);
   ctx.restore();
   drawLabels();
 
@@ -343,6 +436,7 @@ export function drawMap(canvas, camera, world, options = {}) {
     const paths = spacing < 1.3 ? [item.points] : parallelTrackPaths(item);
     const weight = Math.max(2,3*localZoom);
     const blocks = stationPlatformBlocks(item);
+    const style = trackStyle(item);
     if (spacing >= 1.3 && item.platformSlots?.length) {
       const rails = paths.filter(points => backingWeight > margin || pathVisible(points));
       const railPath = trackPath(rails);
@@ -350,16 +444,18 @@ export function drawMap(canvas, camera, world, options = {}) {
       // Keep the station backing from covering the rails on the other side of a join.
       ctx.lineCap = 'butt';
       ctx.lineJoin = 'round';
-      if (rails.length) strokeTracks(ctx,railPath,'#18212b',backingWeight);
+      if (rails.length) strokeRail(ctx,railPath,style,true);
       ctx.fillStyle = platformColor;
       for (const block of blocks) {
         if (pathVisible(block)) ctx.fill(trackPath([block]));
       }
-      if (rails.length) strokeTracks(ctx,railPath,'#ffffff',Math.min(trackWeight,spacing*.65));
+      if (rails.length) strokeRail(ctx,railPath,style,false,Math.min(trackWeight,spacing*.65));
       ctx.restore();
     } else {
-      ctx.setLineDash(draft ? [7,5] : []);
-      for (const points of paths) if (weight > margin || pathVisible(points)) line(points,color,weight);
+      const rails = paths.filter(points => weight > margin || pathVisible(points));
+      ctx.setLineDash(style.elevation === 'tunnel' ? [5,4] : draft ? [7,5] : []);
+      if (style.elevation === 'elevated' && rails.length) strokeTracks(ctx,trackPath(rails),'#9aaab5',weight+2.5);
+      for (const points of rails) line(points,item.power == null ? color : style.color,weight);
       ctx.setLineDash([]);
       // Preserve a legible platform footprint when individual tracks are below pixel scale.
       for (const block of blocks) {
@@ -373,6 +469,61 @@ export function drawMap(canvas, camera, world, options = {}) {
   }
   for (const item of world.stations) stationFootprint(item,false);
   for (const item of pending) if (item.kind === 'station') stationFootprint(item,true);
+  if (localZoom >= .24) {
+    const visible = [...tracks,...world.stations.filter(() => layers.stationFootprints !== false),
+      ...pending.filter(item => item.kind === 'station')].filter(item => pathVisible(item.points));
+    const joints = new Map();
+    const occupied = new Set();
+    const elevationNames = {surface:'At grade',elevated:'Elevated',tunnel:'Tunnel'};
+    function railLabel(point,text,joint = false) {
+      const {x,y} = project(point);
+      if (x < 12 || y < 16 || x > width-12 || y > height-8) return;
+      const slot = `${Math.floor(x/74)},${Math.floor(y/27)}`;
+      if (occupied.has(slot)) return;
+      occupied.add(slot);
+      if (joint) {
+        ctx.beginPath();
+        ctx.arc(x,y,3,0,Math.PI*2);
+        ctx.fillStyle = '#e9f3f0';
+        ctx.fill();
+      }
+      ctx.font = '10px system-ui';
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#031926';
+      ctx.strokeText(text,x,y-8);
+      ctx.fillStyle = '#e9f3f0';
+      ctx.fillText(text,x,y-8);
+    }
+    ctx.save();
+    for (const item of visible) {
+      const power = normalizedPower(item.power);
+      const elevation = item.elevation ?? 'surface';
+      for (const path of spacing < 1.3 ? [item.points] : parallelTrackPaths(item)) {
+        for (const point of [path[0],path.at(-1)]) {
+          const key = `${item.track}/${item.trackType ?? 'standard'}/${endpoint(point)}`;
+          const other = joints.get(key);
+          if (!other) joints.set(key,{power,elevation});
+          else {
+            const labels = [];
+            if (other.elevation !== elevation) labels.push(`${elevationNames[other.elevation]} ↔ ${elevationNames[elevation]}`);
+            if (other.power !== power && railPowerStyles[other.power] && railPowerStyles[power]) {
+              labels.push(`${railPowerStyles[other.power].label} ↔ ${railPowerStyles[power].label}`);
+            }
+            if (labels.length) railLabel(point,labels.join(' · '),true);
+          }
+        }
+      }
+    }
+    for (const item of visible) {
+      const labels = [];
+      if (item.elevation === 'elevated' || item.elevation === 'tunnel') labels.push(elevationNames[item.elevation]);
+      const power = railPowerStyles[normalizedPower(item.power)];
+      if (power) labels.push(power.label);
+      if (labels.length) railLabel(stationCenter(item),labels.join(' · '));
+    }
+    ctx.restore();
+  }
   if (options.anchor) mark(options.anchor,6,'#f3cd7c');
   if (options.laneConnections?.length) {
     ctx.save();
@@ -418,29 +569,7 @@ export function drawMap(canvas, camera, world, options = {}) {
       const b = project(segment.points[i]);
       const x = (a.x + b.x) / 2;
       const y = (a.y + b.y) / 2;
-      const radius = route.letter.length > 2 ? 17 : 11;
-      if (x+radius < 0 || x-radius > width || y+radius < 0 || y-radius > height) continue;
-      ctx.beginPath();
-      if (route.shape === 'Square') ctx.rect(x - radius, y - radius, radius * 2, radius * 2);
-      else if (route.shape === 'Diamond') {
-        ctx.moveTo(x, y - radius);
-        ctx.lineTo(x + radius, y);
-        ctx.lineTo(x, y + radius);
-        ctx.lineTo(x - radius, y);
-        ctx.closePath();
-      } else ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fillStyle = route.color;
-      ctx.fill();
-      ctx.font = 'bold 11px system-ui';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#031926';
-      ctx.strokeText(route.letter, x, y);
-      ctx.fillStyle = '#fff';
-      ctx.fillText(route.letter, x, y);
-      ctx.textAlign = 'start';
-      ctx.textBaseline = 'alphabetic';
+      drawRouteSymbol(ctx,route,x,y,{width,height});
     }
   }
   if (layers.trains !== false) {

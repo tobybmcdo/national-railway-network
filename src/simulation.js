@@ -1,4 +1,4 @@
-import { distance, routePlan } from './railway.js';
+import { distance, fleetTrainTypes, routePlan } from './railway.js';
 
 export const servicePeriods = [
   { id: 'night', name: 'Night', start: 0, end: 360 },
@@ -8,29 +8,86 @@ export const servicePeriods = [
   { id: 'late', name: 'Late evening', start: 1200, end: 1440 },
 ];
 
+export const demandLevels = [
+  {id:'peak',name:'Peak',windows:[[390,570],[960,1140]],legacyPeriod:'morning'},
+  {id:'moderate',name:'Moderate',windows:[[360,390],[570,960],[1140,1290]],legacyPeriod:'day'},
+  {id:'low',name:'Low',windows:[[300,360],[1290,30]],legacyPeriod:'late'},
+  {id:'minimal',name:'Minimal',windows:[[30,300]],legacyPeriod:'night'},
+];
+export const maximumServiceTrains = 64;
+
+const demandPeriods = demandLevels.flatMap(level => level.windows.map(([start,end]) => ({
+  id:level.id,start,end:end > start ? end : end+1440,trafficPeriod:level.legacyPeriod,
+})));
+
+function demandAssignment(route,level) {
+  const saved = route.demandServices;
+  if (!saved) return route.services[level.legacyPeriod];
+  if (level.id !== 'moderate' || saved.moderate) return saved[level.id];
+  return !saved.medium?.unitId && saved.high?.unitId ? saved.high : saved.medium ?? saved.high;
+}
+
+export function demandServicesFor(route) {
+  return Object.fromEntries(demandLevels.map(level => [
+    level.id,structuredClone(demandAssignment(route,level) ?? {unitId:'',interval:15}),
+  ]));
+}
+
+export function periodIsActive(period,minute) {
+  return (minute >= period.start && minute < period.end) || minute+1440 < period.end;
+}
+
 export function validateRoute(world, route) {
   if (!route.name?.trim() || !/^#[0-9a-f]{6}$/i.test(route.color)) {
     throw new Error('Enter a route name and a valid color.');
   }
-  const enabled = servicePeriods.filter(period => route.services[period.id]?.unitId);
-  if (!enabled.length) throw new Error('Configure at least one operating period.');
-  for (const period of enabled) routePlan(world, route, route.services[period.id],period.id);
+  compileRouteServices(world,route);
   return route;
 }
 
+function compileRouteServices(world,route) {
+  const countMode = world.serviceAssignmentMode === 'trains';
+  const periods = route.demandServices ? demandPeriods : servicePeriods;
+  const assignments = route.demandServices ? demandServicesFor(route) : route.services;
+  const byType = Object.hasOwn(route,'trainType');
+  const typeUnit = route.trainType && fleetTrainTypes(world.fleet).get(route.trainType);
+  return periods.flatMap(period => {
+    const service = assignments[period.id];
+    const stops = service?.stops ?? route.stops;
+    if (stops.length < 2 || !(byType ? route.trainType && service?.enabled : service?.unitId)) return [];
+    const trainCount = countMode ? service.trainCount ?? 1 : null;
+    if (trainCount === 0) return [];
+    if (countMode && (!Number.isInteger(trainCount) || trainCount < 0 || trainCount > maximumServiceTrains)) {
+      throw new Error(`Enter a train count from 0 to ${maximumServiceTrains}.`);
+    }
+    if (byType && !typeUnit) throw new Error('Choose an available train type.');
+    const assignment = {...service,unitId:byType ? typeUnit.id : service.unitId};
+    return [{route,period,service,trainCount,plan:routePlan(world,route,countMode ? {...assignment,interval:15} : assignment,
+      period.trafficPeriod ?? period.id)}];
+  });
+}
+
 export function compileServices(world) {
-  return world.routes.flatMap(route => servicePeriods.flatMap(period => {
-    const service = route.services[period.id];
-    return service?.unitId ? [{ route, period, service, plan: routePlan(world, route, service,period.id) }] : [];
-  }));
+  return world.routes.flatMap(route => compileRouteServices(world,route));
 }
 
 export function getActiveTrains(services, clock) {
   const active = [];
-  for (const { route, period, service, plan } of services) {
-    const offset = ((Number(route.offset ?? 0) % service.interval) + service.interval) % service.interval;
+  for (const { route, period, service, plan, trainCount } of services) {
     const duration = route.loop ? plan.minutes : plan.minutes * 2;
-    const firstDay = Math.max(0, Math.floor((clock - duration) / 1440));
+    if (trainCount != null) {
+      const minute = clock % 1440;
+      if (!periodIsActive(period,minute)) continue;
+      for (let index = 0; index < trainCount; index++) {
+        const phase = clock-Number(route.offset ?? 0)+index*duration/trainCount;
+        const age = ((phase % duration)+duration)%duration;
+        active.push(trainAtAge(route,plan,age,`${route.id}-train-${index}`));
+      }
+      continue;
+    }
+    const offset = ((Number(route.offset ?? 0) % service.interval) + service.interval) % service.interval;
+    const overnight = Math.max(0,period.end-1440);
+    const firstDay = Math.max(overnight ? -1 : 0,Math.floor((clock-duration-overnight)/1440));
     const lastDay = Math.floor(clock / 1440);
     for (let day = firstDay; day <= lastDay; day++) {
       const start = day * 1440 + period.start + offset;
@@ -39,27 +96,25 @@ export function getActiveTrains(services, clock) {
       for (let departure = firstDeparture; departure < end && departure <= clock; departure += service.interval) {
         const age = clock - departure;
         if (age >= duration) continue;
-        const reverse = !route.loop && age >= plan.minutes;
-        let elapsed = reverse ? age - plan.minutes : age;
-        const legs = reverse ? plan.legs.toReversed() : plan.legs;
-        for (const leg of legs) {
-          const travel = leg.travelMinutes;
-          if (elapsed < travel + 1) {
-            const minutes = Math.min(travel,elapsed);
-            active.push({
-              id: `${route.id}-${departure}`,
-              color: route.color,
-              routeId: route.id,
-              point: pointOnLeg(leg, reverse ? travel - minutes : minutes),
-            });
-            break;
-          }
-          elapsed -= travel + 1;
-        }
+        active.push(trainAtAge(route,plan,age,`${route.id}-${departure}`));
       }
     }
   }
-  return active;
+  return active.filter(Boolean);
+}
+
+function trainAtAge(route,plan,age,id) {
+  const reverse = !route.loop && age >= plan.minutes;
+  let elapsed = reverse ? age-plan.minutes : age;
+  const legs = reverse ? plan.legs.toReversed() : plan.legs;
+  for (const leg of legs) {
+    const travel = leg.travelMinutes;
+    if (elapsed < travel+1) {
+      const minutes = Math.min(travel,elapsed);
+      return {id,color:route.color,routeId:route.id,point:pointOnLeg(leg,reverse ? travel-minutes : minutes)};
+    }
+    elapsed -= travel+1;
+  }
 }
 
 function pointOnLeg(leg, minutes) {

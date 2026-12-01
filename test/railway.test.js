@@ -3,8 +3,104 @@ import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cities, newWorld, buildProject, buyCustomTrain, buyTrain, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
-import { compileServices, getActiveTrains, validateRoute } from '../src/simulation.js';
+import { compileServices, demandServicesFor, getActiveTrains, validateRoute } from '../src/simulation.js';
 import { createSaveStore } from '../src/saves.js';
+
+test('custom station length stays fixed as it pivots and large stations build straight', async () => {
+  const {offsetPoint,trackCurvePercent,trackSectionGeometry} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const start = {point:world.city};
+  const settings = {kind:'station',name:'Central',track:'standard',trackType:'standard',
+    power:'none',elevation:'surface',platforms:1,platformSlots:[1],platformWidth:'normal',customLength:400};
+  const aim = (east,north) => ({point:offsetPoint(start.point,east,north)});
+  function station(lanes,stationTurn,pointer) {
+    const layout = {...settings,lanes,stationTurn};
+    return {...layout,...trackSectionGeometry(start,pointer,lanes,'station',layout)};
+  }
+  const curved = station(4,45,aim(200,0));
+  assert.ok(curved.curvePercent > 0);
+  assert.ok(Math.abs(pathLength(curved.points)-400) < .1);
+  const east = station(48,0,aim(100,0));
+  const north = station(48,0,aim(0,800));
+  assert.deepEqual(east.points[0],north.points[0]);
+  assert.notDeepEqual(east.points.at(-1),north.points.at(-1));
+  for (const item of [east,north]) {
+    assert.equal(item.length,400);
+    assert.ok(Math.abs(pathLength(item.points)-400) < .1);
+    assert.equal(item.trackPaths.length,48);
+    assert.equal(trackCurvePercent(item),0);
+  }
+  world.projects.push({id:'draft',items:[{...east,id:'large',stationTurn:45}]});
+  assert.throws(() => buildProject(world,'draft',{charge:false}),/straight above four tracks/);
+  world.projects[0].items[0] = {...east,id:'large'};
+  buildProject(world,'draft',{charge:false});
+  assert.equal(world.stations[0].lanes,48);
+});
+
+test('stations replace sections of built track without breaking the connected lanes', async () => {
+  const {closestTrackPosition,offsetPoint,parallelTrackPaths,stationOnTrack} = await import('../src/geometry.js');
+  const world = newWorld(cities[0]);
+  const point = (x,y = 0) => offsetPoint(world.city,x,y);
+  const track = {id:'main',kind:'track',track:'standard',trackType:'standard',
+    power:'none',elevation:'surface',lanes:2,points:[point(0),point(1000)]};
+  world.tracks.push(track);
+  const {kind,points,...settings} = track;
+  function station(id,from,to) {
+    const layout = {lanes:2,platformSlots:[1],platformWidth:'normal'};
+    const start = closestTrackPosition(point(from,4),[track],10,true);
+    const end = closestTrackPosition(point(to,-4),[track],10);
+    return {...settings,...layout,id,kind:'station',name:id,platforms:1,...stationOnTrack(start,end,layout)};
+  }
+  const first = station('First',350,200);
+  const second = station('Second',600,800);
+  assert.ok(Math.abs(first.length-150) < .01);
+  const overlap = station('Overlap',300,500);
+  world.projects.push({id:'overlap',items:[first,overlap]},{id:'stations',items:[first,second]});
+  assert.throws(() => buildProject(world,'overlap',{charge:false}),/same section/);
+  assert.deepEqual(world.tracks,[track]);
+  assert.equal(world.stations.length,0);
+  buildProject(world,'stations',{charge:false});
+  assert.equal(world.tracks.length,3);
+  assert.equal(world.stations.length,2);
+  assert.ok(world.stations.every(item => !item.trackReplacement));
+  assert.ok(Math.abs(world.tracks.reduce((sum,item) => sum+pathLength(item.points),0)-650) < .01);
+  for (const path of parallelTrackPaths(track)) {
+    const route = findRailPath(world,endpoint(path[0]),endpoint(path.at(-1)),{modelId:'diesel'});
+    assert.deepEqual([...new Set(route.segments.map(segment => segment.itemId))],
+      ['main','First','First:track-after','Second','Second:track-after']);
+  }
+});
+
+test('station replacement connects the chosen lanes before the platform and preserves bypass tracks', async () => {
+  const {offsetPoint,parallelTrackPaths,stationOnTrack} = await import('../src/geometry.js');
+  for (const [sourceLanes,stationLanes,sourceFirst,stationFirst] of [[4,2,1,0],[2,4,0,1]]) {
+    const world = newWorld(cities[0]);
+    const end = offsetPoint(world.city,1000,0);
+    const track = {id:'main',kind:'track',track:'standard',trackType:'standard',lanes:sourceLanes,
+      power:'none',elevation:'surface',points:[world.city,end]};
+    const layout = {lanes:stationLanes,platformSlots:[stationLanes/2],platformWidth:'wide',sourceFirst,stationFirst};
+    const station = {...track,...layout,id:'station',kind:'station',name:'Station',platforms:1,
+      ...stationOnTrack({track,fraction:.25},{track,fraction:.65},layout)};
+    world.tracks.push(track);
+    world.projects.push({id:'draft',items:[station]});
+    buildProject(world,'draft',{charge:false});
+    const before = world.tracks.find(item => item.id === track.id);
+    const oldPaths = parallelTrackPaths(track);
+    const paths = parallelTrackPaths(before);
+    const platforms = parallelTrackPaths(station);
+    assert.ok(paths[sourceFirst].length > 2);
+    assert.deepEqual(paths[sourceFirst][0],oldPaths[sourceFirst][0]);
+    assert.deepEqual(paths[sourceFirst].at(-1),platforms[stationFirst][0]);
+    const spacing = index => pathLength([platforms[stationFirst][index],platforms[stationFirst+1][index]]);
+    assert.ok(Math.abs(spacing(0)-spacing(10)) < .01,'Track spacing is constant through the station');
+    for (const [index,path] of oldPaths.entries()) {
+      const route = findRailPath(world,endpoint(path[0]),endpoint(path.at(-1)),{modelId:'diesel'});
+      assert.ok(route);
+      const middle = index >= sourceFirst && index < sourceFirst+2 ? 'station' : `station:bypass:${index}`;
+      assert.ok(route.segments.some(segment => segment.itemId === middle));
+    }
+  }
+});
 
 test('overlap detection checks track lanes, elevations and shared endpoints', async () => {
   const { overlapsTrackAtSameElevation, offsetPoint } = await import('../src/geometry.js');
@@ -218,6 +314,42 @@ test('construction commits both stations and the connector as a single project',
   assert.equal(world.projects.length, 0);
 });
 
+test('construction connections require matching type, gauge and elevation but allow different power', () => {
+  for (const [key,value] of [['trackType','high-speed'],['track','narrow'],['elevation','tunnel']]) {
+    const {world} = fixture();
+    world.projects[0].items[2][key] = value;
+    assert.throws(() => buildProject(world,'starter',{charge:false}),/must match in track type, gauge, and elevation/);
+    assert.equal(world.tracks.length,0);
+  }
+  const {world} = fixture();
+  world.projects[0].items[2].power = 'third rail';
+  buildProject(world,'starter',{charge:false});
+  assert.equal(world.tracks[0].power,'third rail');
+});
+
+test('through trains slow on platform tracks according to type and keep full speed on bypass lanes', () => {
+  for (const [trackType,limit] of [['standard',40],['high-speed',60]]) {
+    for (const lane of [0,1]) {
+      const {world,a,b} = fixture();
+      const [, ,connector] = world.projects[0].items;
+      const path = lat => [{lat,lon:-76.995},{lat,lon:-76.985}];
+      const paths = [path(39),path(39.00004)];
+      const middle = {...a,id:'through',name:'Through',trackType,lanes:2,platformSlots:[2],
+        points:path(39.00002),trackPaths:paths};
+      a.trackType = b.trackType = trackType;
+      world.projects[0].items = [a,b,middle,{...connector,trackType,points:[a.points.at(-1),paths[lane][0]]},
+        {...connector,id:'last',trackType,points:[paths[lane].at(-1),b.points[0]]}];
+      buildProject(world,'starter',{charge:false});
+      const unit = buyTrain(world,'regional-diesel',2,{charge:false});
+      const {legs,model} = routePlan(world,{stops:[a.id,b.id]},{unitId:unit.id,interval:10});
+      const passing = legs[0].segments.filter(segment => segment.itemId === middle.id);
+      assert.equal(passing.length,2);
+      assert.ok(passing.every(segment => segment.platformAdjacent === (lane === 0)));
+      assert.ok(passing.every(segment => segment.speed === (lane === 0 ? limit*1.609344 : model.speed)));
+    }
+  }
+});
+
 test('guideway lane limits and train compatibility are enforced', () => {
   const {world,a,b} = fixture();
   const items = world.projects[0].items;
@@ -293,6 +425,30 @@ test('routes enforce connectivity, electrification, length, and terminus platfor
   assert.throws(() => routePlan(world, route, { unitId: unit.id, interval: 10 }), /connects/);
 });
 
+test('routes can save stops and service separately before they start running', () => {
+  const {world,a,b} = fixture();
+  buildProject(world,'starter');
+  const unit = buyTrain(world,'diesel',4);
+  const route = {id:'future',name:'Future Line',color:'#008888',stops:[],services:{}};
+  world.routes.push(route);
+  assert.equal(validateRoute(world,route),route);
+  assert.deepEqual(compileServices(world),[]);
+  route.stops.push(a.id,b.id);
+  assert.equal(validateRoute(world,route),route);
+  assert.deepEqual(compileServices(world),[]);
+  route.services.morning = {unitId:unit.id,interval:15};
+  route.stops.pop();
+  assert.equal(validateRoute(world,route),route);
+  assert.deepEqual(compileServices(world),[]);
+  route.stops.push(b.id);
+  assert.equal(compileServices(world).length,1);
+  route.services.morning.stops = [a.id];
+  assert.deepEqual(compileServices(world),[]);
+  route.services.morning.stops.push(b.id);
+  world.tracks = [];
+  assert.throws(() => validateRoute(world,route),/No compatible track/);
+});
+
 test('timetable offsets affect departures and trains move on the connected railway', () => {
   const { world, a, b } = fixture();
   buildProject(world, 'starter');
@@ -308,6 +464,57 @@ test('timetable offsets affect departures and trains move on the connected railw
   const [moving] = getActiveTrains(schedules, 363.5);
   assert.ok(moving.point.lon > departure.point.lon);
   assert.equal(getActiveTrains(schedules, 371).length, 0);
+});
+
+test('demand schedules support exact train counts and shorter catalog consists', () => {
+  const {world,a,b} = fixture();
+  buildProject(world,'starter');
+  const unit = buyTrain(world,'diesel',4);
+  const route = {id:'demand',name:'Demand Line',color:'#008888',stops:[a.id,b.id],services:{},demandServices:{
+    peak:{unitId:unit.id,interval:12,trainCount:3,cars:2},
+    moderate:{unitId:unit.id,interval:20,trainCount:1},
+    low:{unitId:unit.id,interval:17,trainCount:2},
+    minimal:{unitId:unit.id,interval:30,trainCount:0},
+  }};
+  world.routes.push(route);
+  world.serviceAssignmentMode = 'trains';
+  const counts = compileServices(world);
+  assert.equal(counts.find(({period}) => period.id === 'peak').plan.model.length,50);
+  for (const [time,count] of [[0,2],[29.99,2],[30,0],[299,0],[350,2],[360,1],[389.99,1],[390,3],[569.99,3],
+    [570,1],[960,3],[1140,1],[1289.99,1],[1290,2],[1440,2],[1470,0],[1830,3]]) {
+    assert.equal(getActiveTrains(counts,time).length,count,`Demand at minute ${time}`);
+  }
+  route.demandServices.peak.cars = 5;
+  assert.throws(() => validateRoute(world,route),/available length/);
+  route.demandServices.peak.cars = 2;
+  world.serviceAssignmentMode = 'interval';
+  const intervals = compileServices(world);
+  assert.equal(intervals.find(({period}) => period.id === 'peak').service.interval,12);
+  assert.equal(getActiveTrains(intervals,390).length,1);
+  assert.equal(getActiveTrains(intervals,1440).length,0);
+  assert.equal(getActiveTrains(intervals,1443).length,1);
+  const migrated = {services:{},demandServices:{
+    high:{unitId:'high',trainCount:4},medium:{unitId:'medium',trainCount:2},
+  }};
+  assert.equal(demandServicesFor(migrated).moderate.trainCount,2);
+  delete migrated.demandServices.medium;
+  assert.equal(demandServicesFor(migrated).moderate.trainCount,4);
+});
+
+test('a route-wide train type selects an available consist for each enabled demand', () => {
+  const {world,a,b} = fixture();
+  buildProject(world,'starter');
+  buyTrain(world,'diesel',2);
+  const larger = buyTrain(world,'diesel',4);
+  const route = {id:'type',name:'Type Line',color:'#008888',stops:[a.id,b.id],trainType:'diesel',
+    demandServices:{peak:{enabled:true,interval:12,cars:3},moderate:{enabled:false,interval:20}}};
+  world.routes.push(route);
+  const schedules = compileServices(world);
+  assert.ok(schedules.every(({period,plan}) => period.id === 'peak' && plan.unit.id === larger.id && plan.unit.cars === 3));
+  assert.equal(schedules.length,2);
+  assert.equal(route.demandServices.peak.unitId,undefined);
+  route.trainType = '';
+  assert.deepEqual(compileServices(world),[]);
 });
 
 test('three-slot save store keeps manual saves and two autosave snapshots', async () => {

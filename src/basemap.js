@@ -113,6 +113,8 @@ function simplifyRoads(roads) {
   });
 }
 
+const buildingFootprintZoom = .24;
+
 const {lakes,greatLakes,rivers} = makePaths(nationalData,mercator);
 const publicLandPaths = makePaths(publicLandData,mercator);
 const airportTiles = Object.entries(airportData).map(([id,rings]) => {
@@ -181,6 +183,9 @@ export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
   const {x,y} = mercator(camera.center);
   const showCounties = mapLayerEnabled(layers,'counties');
   const closeZoom = zoom >= .009;
+  const countyColor = closeZoom ? '#8ea5b7' : '#718299';
+  const countyWeight = closeZoom ? 2.1 : 1.25;
+  const countyDash = closeZoom ? [1,4] : [];
   const strokeGroups = (groups,color,weight,dash = []) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = weight/zoom;
@@ -193,12 +198,12 @@ export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   if (showCounties) {
-    strokeGroups(boundaries.counties,'#718299',closeZoom ? .95 : .85,closeZoom ? [.1,3] : []);
+    strokeGroups(boundaries.counties,countyColor,countyWeight,countyDash);
   }
   if (layers.states !== false) {
-    strokeGroups(boundaries.states,'#537488',closeZoom ? 1 : .85,closeZoom ? [5,3] : []);
+    strokeGroups(boundaries.states,closeZoom ? '#7894a8' : '#93b7cc',1.9);
   } else if (showCounties) {
-    strokeGroups(boundaries.states,'#718299',closeZoom ? .95 : .85,closeZoom ? [.1,3] : []);
+    strokeGroups(boundaries.states,countyColor,countyWeight,countyDash);
   }
   ctx.setLineDash([]);
   ctx.strokeStyle = '#48687a';
@@ -271,6 +276,7 @@ function loadIndex(entry,repaint) {
 
 export function drawBasemap(ctx, camera, width, height, layers, repaint) {
   const { zoom } = camera;
+  const showBuildings = layers.buildings !== false && zoom >= buildingFootprintZoom;
   if (zoom < geographyLayers.majorPlaces.minZoom) {
     clearMapTiles();
     return [];
@@ -287,7 +293,6 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
     const y = height/2 + (origin.y-region.center.y)*zoom;
     const reach = 100000*zoom+tilePadding;
     if (x+reach < 0 || x-reach > width || y+reach < 0 || y-reach > height) continue;
-    const showBuildings = layers.buildings !== false && zoom >= .032;
     if (!showBuildings && [layers.roads,layers.green,layers.water,layers.landUse].every(layer => layer === false)) continue;
     const detailReach = 10000*zoom+tilePadding;
     const useDetail = zoom >= .032 && Math.abs(x-width/2) <= width/2+detailReach && Math.abs(y-height/2) <= height/2+detailReach;
@@ -300,9 +305,9 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
       for (const {left,top,size} of detail.ready) ctx.rect(left,top,size,size);
       ctx.clip('evenodd');
     }
-    drawTiles(regional);
+    drawTiles(regional,false);
     ctx.restore();
-    if (detail) drawTiles(detail.ready);
+    if (detail) drawTiles(detail.ready,showBuildings);
   }
   const labels = [];
   for (const [layer,{bundle,tileZoom,minZoom,maxZoom = Infinity,control = layer}] of Object.entries(geographyLayers)) {
@@ -373,14 +378,13 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
     return {ready,coversViewport};
   }
 
-  function drawTiles(tiles) {
-    const showBuildings = layers.buildings !== false && zoom >= .032;
+  function drawTiles(tiles,showFootprints) {
     const showStreams = layers.water !== false && zoom >= streamZoom;
     const showRoadDetail = zoom >= .032;
     const showRoads = layers.roads !== false;
     const enabled = {
       green:layers.green !== false,water:layers.water !== false,streams:showStreams,
-      buildings:showBuildings,roads:showRoads && showRoadDetail,
+      buildings:showFootprints,roads:showRoads && showRoadDetail,
       mainRoads:showRoads && showRoadDetail,roadLinks:showRoads,accessRoads:showRoads && showRoadDetail,
     };
     for (const {tile,left,top,size} of tiles) {
@@ -415,7 +419,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
         ctx.fillStyle = '#144763';
         ctx.fill(water);
       }
-      if (showBuildings) {
+      if (showFootprints && buildings) {
         ctx.fillStyle = '#718394';
         ctx.fill(buildings);
       }

@@ -1,14 +1,15 @@
-import { distance, parallelTrackPaths, stationPlatformWidths, tracksWithStationApproaches } from './geometry.js';
+import { distance, parallelTrackPaths, stationOnTrack, stationPlatformWidths, trackCurvePercent, tracksWithStationApproaches, tracksWithStationReplacements } from './geometry.js';
 import { formatLength } from './units.js';
 export { distance };
 
 export const maximumTrackLanes = 24;
+export const maximumCustomStationTracks = 48;
 
 export const trackTypes = {
-  standard: {name: 'Standard', maxLanes: 4},
-  'high-speed': {name: 'High Speed', maxLanes: 4},
-  maglev: {name: 'Maglev', maxLanes: 2},
-  'street-running': {name: 'Street-running', maxLanes: 2},
+  standard: {name: 'Standard', maxLanes: 4, platformMph:40},
+  'high-speed': {name: 'High Speed', maxLanes: 4, platformMph:60},
+  maglev: {name: 'Maglev', maxLanes: 2, platformMph:80},
+  'street-running': {name: 'Street-running', maxLanes: 2, platformMph:15},
 };
 
 export const powerTypes = {
@@ -78,6 +79,7 @@ export const customCars = {
   cafe: {name:'Cafe',length:25,price:1100000},
 };
 export const seatingClasses = {coach:'Coach',business:'Business',first:'First Class'};
+export const minimumCustomCars = 2;
 export const maximumCustomCars = 16;
 
 export function customTrainDetails(engineId, consist) {
@@ -100,10 +102,30 @@ export function customTrainDetails(engineId, consist) {
 }
 
 export function trainModel(unit) {
-  if (unit?.modelId === 'custom') return customTrainDetails(unit.engine,unit.consist);
+  if (unit?.modelId === 'custom') {
+    const model = customTrainDetails(unit.engine,unit.consist);
+    return unit.name ? {...model,name:unit.name} : model;
+  }
   const model = catalog.find(item => item.id === unit?.modelId);
   return model && {...model,length:unit.cars * model.carLength};
 }
+
+export function trainTypeKey(unit) {
+  if (unit.modelId !== 'custom') return unit.modelId;
+  return `custom:${JSON.stringify([unit.engine,unit.consist.map(car => [car.type,car.seating ?? null])])}`;
+}
+
+export function fleetTrainTypes(fleet) {
+  const types = new Map();
+  for (const unit of fleet) {
+    const key = trainTypeKey(unit);
+    if ((types.get(key)?.cars ?? 0) < unit.cars) types.set(key,unit);
+  }
+  return types;
+}
+export const routeCatalogCarSteps = new Map([
+  ['heavy-metro',1],['light-metro',1],['light-rail',1],['maglev',2],['high-speed',2],
+]);
 
 export function newWorld(city, name = city.name) {
   return {
@@ -128,8 +150,8 @@ export function projectCost(project) {
   });
 }
 
-const minimumStationLength = 30;
-const maximumStationLength = 1200;
+export const minimumStationLength = 30;
+export const maximumStationLength = 1200;
 export function stationLengthRange(units) {
   return `${formatLength(minimumStationLength,units)} to ${formatLength(maximumStationLength,units)}`;
 }
@@ -149,9 +171,46 @@ export function stationPlatformSlots(lanes,count,selected = []) {
   return slots.sort((a,b) => a-b);
 }
 
-function validateItem(item,units) {
+export function stationPassSpeed(station) {
+  return mph((trackTypes[station.trackType] ?? trackTypes.standard).platformMph);
+}
+
+function platformAdjacent(station,lane) {
+  if (!station.platforms) return false;
+  if (lane == null) return true;
+  const slots = station.platformSlots ?? stationPlatformSlots(station.lanes,station.platforms);
+  return slots.some(slot => lane === station.lanes-slot || lane === station.lanes-slot-1);
+}
+
+export function sameTrackCharacteristics(a,b) {
+  return a.track === b.track && (a.trackType ?? 'standard') === (b.trackType ?? 'standard') &&
+    (a.elevation ?? 'surface') === (b.elevation ?? 'surface');
+}
+
+export function validateTrackConnections(items,changedItems) {
+  const endpoints = item => new Set([item.points,...parallelTrackPaths(item)]
+    .flatMap(path => [endpoint(path[0]),endpoint(path.at(-1))]));
+  const changed = new Map();
+  for (const item of changedItems) {
+    for (const key of endpoints(item)) {
+      if (!changed.has(key)) changed.set(key,[]);
+      changed.get(key).push(item);
+    }
+  }
+  for (const item of items) {
+    for (const key of endpoints(item)) {
+      if (changed.get(key)?.some(other => other.id !== item.id && !sameTrackCharacteristics(item,other))) {
+        throw new Error('Connected track and stations must match in track type, gauge, and elevation.');
+      }
+    }
+  }
+}
+
+export function validateConstructionItem(item,units) {
   const trackType = item.trackType;
-  const maxLanes = trackType == null ? maximumTrackLanes
+  const custom = item.kind === 'station' && item.customLength != null;
+  const maxLanes = custom && Object.hasOwn(trackTypes,trackType) ? maximumCustomStationTracks
+    : trackType == null ? maximumTrackLanes
     : Object.hasOwn(trackTypes,trackType) ? trackTypes[trackType].maxLanes : 0;
   if (!['station', 'track'].includes(item.kind)
     || !Number.isInteger(item.lanes) || item.lanes < 1 || item.lanes > maxLanes
@@ -174,12 +233,17 @@ function validateItem(item,units) {
       || item.platformSlots.some(slot => !Number.isInteger(slot) || slot < 0 || slot > item.lanes))))) {
     throw new Error(`Enter a station name, a length from ${stationLengthRange(units)}, and a valid platform count.`);
   }
+  if (custom && (!validStationLength(item.customLength) || item.length !== item.customLength ||
+      Math.abs(pathLength(item.points)-item.length) > 1 ||
+      (item.lanes > 4 && (item.stationTurn || trackCurvePercent(item) > .01)))) {
+    throw new Error('Custom stations must match their selected length and be straight above four tracks.');
+  }
 }
 
 export function buildProject(world, projectId, {charge = true} = {}) {
   const project = world.projects.find(item => item.id === projectId);
   if (!project?.items.length) throw new Error('Add construction to this project first.');
-  project.items.forEach(item => validateItem(item,world.units));
+  project.items.forEach(item => validateConstructionItem(item,world.units));
   const existing = [...world.tracks, ...world.stations];
   const ids = [...existing, ...project.items].map(item => item.id);
   if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
@@ -191,15 +255,55 @@ export function buildProject(world, projectId, {charge = true} = {}) {
   const tracks = project.items.filter(item => item.kind === 'track');
   const allTracks = [...world.tracks,...tracks];
   validateTrackApproaches(allTracks,[...world.stations,...stations],stations);
-  world.tracks = tracksWithStationApproaches(allTracks,stations);
+  const adjusted = tracksWithStationApproaches(allTracks,stations);
+  validateTrackReplacements(world.tracks,adjusted,stations);
+  const finalTracks = tracksWithStationReplacements(adjusted,stations);
+  const newIds = new Set(tracks.map(track => track.id));
+  validateTrackConnections([...finalTracks,...world.stations,...stations],
+    [...finalTracks.filter(track => newIds.has(track.id)),...stations]);
+  world.tracks = finalTracks;
   world.stations.push(...stations.map(station => {
-    if (!station.trackApproaches) return station;
-    const {trackApproaches,...builtStation} = station;
+    if (!station.trackApproaches && !station.trackReplacement) return station;
+    const {trackApproaches,trackReplacement,...builtStation} = station;
     return builtStation;
   }));
   if (charge) world.budget -= cost;
   world.projects = world.projects.filter(item => item.id !== projectId);
   return cost;
+}
+
+function validateTrackReplacements(builtTracks,adjusted,stations) {
+  const replacements = stations.filter(station => station.trackReplacement);
+  if (!replacements.length) return;
+  const built = new Set(builtTracks.map(track => track.id));
+  const tracks = new Map(adjusted.map(track => [track.id,track]));
+  const ranges = new Map();
+  for (const station of replacements) {
+    const {itemId,from,to,sourceFirst,stationFirst} = station.trackReplacement;
+    const track = tracks.get(itemId);
+    if (!track || !built.has(itemId)) throw new Error('The existing track for this station is no longer available.');
+    const connected = Math.min(track.lanes,station.lanes);
+    const legacy = sourceFirst == null && stationFirst == null && track.lanes === station.lanes;
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to > 1 || from >= to ||
+        (!legacy && (from === 0 || to === 1 || !Number.isInteger(sourceFirst) || sourceFirst < 0 ||
+          sourceFirst+connected > track.lanes || !Number.isInteger(stationFirst) || stationFirst < 0 ||
+          stationFirst+connected > station.lanes)) ||
+        track.track !== station.track || track.trackType !== station.trackType ||
+        track.elevation !== station.elevation) {
+      throw new Error('This station no longer matches the existing track.');
+    }
+    const previous = ranges.get(itemId) ?? [];
+    if (previous.some(range => range.from <= to && from <= range.to)) throw new Error('Leave room for approaches between stations on the same section of track.');
+    previous.push({from,to});
+    ranges.set(itemId,previous);
+    const expected = stationOnTrack({track,fraction:from},{track,fraction:to},{...station,sourceFirst,stationFirst});
+    if (legacy) continue;
+    if (parallelTrackPaths(station).some((path,lane) =>
+      !expected.trackPaths[lane] || endpoint(path[0]) !== endpoint(expected.trackPaths[lane][0]) ||
+      endpoint(path.at(-1)) !== endpoint(expected.trackPaths[lane].at(-1)))) {
+      throw new Error('The existing track changed. Place the station again.');
+    }
+  }
 }
 
 function validateTrackApproaches(tracks,stations,newStations) {
@@ -248,9 +352,12 @@ export function buyTrain(world, modelId, cars, {charge = true} = {}) {
   return addTrain(world,{modelId,cars},cost,charge);
 }
 
-export function buyCustomTrain(world, engine, consist, {charge = true} = {}) {
+export function buyCustomTrain(world, engine, consist, {charge = true,name = ''} = {}) {
   const {price} = customTrainDetails(engine,consist);
-  return addTrain(world,{modelId:'custom',engine,cars:consist.length,consist:consist.map(car => ({...car}))},price,charge);
+  if (consist.length < minimumCustomCars) throw new Error('Choose at least two cars behind the engine.');
+  const label = name.trim();
+  return addTrain(world,{modelId:'custom',engine,cars:consist.length,consist:consist.map(car => ({...car})),
+    ...(label ? {name:label} : {})},price,charge);
 }
 
 function addTrain(world, details, cost, charge) {
@@ -280,29 +387,31 @@ export function findRailPath(world, origin, destination, unit) {
   const items = [...world.tracks, ...world.stations].filter(item => compatible(item,model));
   // Older saves can contain centerline-only connections.
   return findPath(items,origin,destination,parallelTrackPaths) ??
-    findPath(items.filter(item => !item.laneConnection),origin,destination,item => [item.points]);
+    findPath(items.filter(item => !item.laneConnection),origin,destination,item => [item.points],true);
 }
 
-function findPath(items,origin,destination,pathsFor) {
+function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
   const graph = new Map();
-  function addEdge(from, to, points, item) {
+  function addEdge(from, to, points, item, adjacent = false) {
     const edges = graph.get(from) ?? [];
-    edges.push({ to, points, itemId: item.id, length: pathLength(points) });
+    edges.push({ to, points, itemId: item.id, length: pathLength(points), platformAdjacent:adjacent });
     graph.set(from, edges);
   }
 
   for (const item of items) {
-    for (const points of pathsFor(item)) {
+    for (const [lane,points] of pathsFor(item).entries()) {
       const first = points[0];
       const last = points.at(-1);
       const start = endpoint(first);
       const end = endpoint(last);
       if (item.kind === 'station') {
         const {before,after} = stationPathHalves(points);
-        addEdge(start, item.id, before, item);
-        addEdge(item.id, start, before.toReversed(), item);
-        addEdge(item.id, end, after, item);
-        addEdge(end, item.id, after.toReversed(), item);
+        const midpoint = item.id === origin || item.id === destination ? item.id : `${item.id}:lane:${lane}`;
+        const adjacent = platformAdjacent(item,centerlineOnly ? null : lane);
+        addEdge(start, midpoint, before, item,adjacent);
+        addEdge(midpoint, start, before.toReversed(), item,adjacent);
+        addEdge(midpoint, end, after, item,adjacent);
+        addEdge(end, midpoint, after.toReversed(), item,adjacent);
       } else {
         addEdge(start, end, points, item);
         addEdge(end, start, points.toReversed(), item);
@@ -367,7 +476,19 @@ export function stationCenter(station) {
 }
 
 export function routePlan(world, route, service, periodId) {
-  const unit = world.fleet.find(item => item.id === service.unitId);
+  const owned = world.fleet.find(item => item.id === service.unitId);
+  let unit = owned;
+  const carStep = route.trainType && owned && routeCatalogCarSteps.get(owned.modelId);
+  if (owned && owned.modelId !== 'custom' && (service.cars != null || carStep === 2)) {
+    const type = catalog.find(item => item.id === owned.modelId);
+    const maximum = carStep ? maximumCatalogCars : owned.cars;
+    const selected = service.cars ?? owned.cars;
+    if (!type || !Number.isInteger(selected) || selected < type.minCars || selected > maximum) {
+      throw new Error('Choose a car count within the assigned train type’s available length.');
+    }
+    const cars = carStep === 2 ? type.minCars + Math.floor((selected-type.minCars)/2)*2 : selected;
+    unit = {...owned,cars};
+  }
   const model = trainModel(unit);
   if (!model) throw new Error('Choose an owned trainset.');
   if (!Number.isInteger(service.interval) || service.interval < 1 || service.interval > 360) {
@@ -400,7 +521,10 @@ export function routePlan(world, route, service, periodId) {
       let speed = model.dieselSpeed && normalizedPower(item.power) !== normalizedPower(model.power)
         ? model.dieselSpeed : model.speed;
       if (item.trackType === 'street-running') speed = Math.min(speed,streetSpeed);
-      return {...segment,minutes:segment.length * 0.06 / speed};
+      if (segment.platformAdjacent && item.id !== sequence[index] && item.id !== stop) {
+        speed = Math.min(speed,stationPassSpeed(item));
+      }
+      return {...segment,speed,minutes:segment.length * 0.06 / speed};
     });
     return {...plan,segments,travelMinutes:segments.reduce((sum,segment) => sum + segment.minutes,0)};
   });

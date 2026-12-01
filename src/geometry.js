@@ -175,6 +175,150 @@ export function closestInfrastructure(point,items,radius) {
   return result;
 }
 
+export function closestTrackPosition(point,tracks,radius,interiorOnly = false) {
+  const {x,y} = mercator(point);
+  let nearest = radius;
+  let result;
+  for (const track of tracks) {
+    const distances = stationDistances(track.points);
+    const total = distances.at(-1);
+    if (!total) continue;
+    for (const [index,{start,end}] of trackSegments(track.points).entries()) {
+      const dx = end.x-start.x;
+      const dy = end.y-start.y;
+      const t = Math.max(0,Math.min(1,((x-start.x)*dx+(y-start.y)*dy)/(dx*dx+dy*dy || 1)));
+      const separation = Math.hypot(x-start.x-t*dx,y-start.y-t*dy);
+      if (separation > nearest) continue;
+      const offset = distances[index]+t*(distances[index+1]-distances[index]);
+      if (interiorOnly && Math.min(offset,total-offset) < 2) continue;
+      nearest = separation;
+      result = {track,fraction:offset/total,point:interpolatePoint(track.points[index],track.points[index+1],t)};
+    }
+  }
+  return result;
+}
+
+function interpolatePoint(a,b,fraction) {
+  if (fraction <= 0) return a;
+  if (fraction >= 1) return b;
+  return {lat:a.lat+(b.lat-a.lat)*fraction,lon:a.lon+(b.lon-a.lon)*fraction};
+}
+
+function sliceTrackPath(points,from,to) {
+  const distances = stationDistances(points);
+  const length = distances.at(-1);
+  const start = from*length;
+  const end = to*length;
+  const at = offset => {
+    const next = distances.findIndex((distance,index) => index > 0 && distance >= offset);
+    if (next < 0) return points.at(-1);
+    const previous = distances[next-1];
+    return interpolatePoint(points[next-1],points[next],(offset-previous)/(distances[next]-previous || 1));
+  };
+  return [at(start),...points.filter((point,index) => distances[index] > start && distances[index] < end),at(end)];
+}
+
+function trackSlice(track,from,to) {
+  return {
+    points:sliceTrackPath(track.points,from,to),
+    trackPaths:parallelTrackPaths(track).map(path => sliceTrackPath(path,from,to)),
+  };
+}
+
+export function stationOnTrack(start,end,layout) {
+  const {track} = start;
+  const [from,to] = [start.fraction,end.fraction].sort((a,b) => a-b);
+  const section = trackSlice(track,from,to);
+  const length = stationDistances(section.points).at(-1);
+  const count = Math.min(track.lanes,layout.lanes);
+  const sourceFirst = layout.sourceFirst ?? Math.floor((track.lanes-count)/2);
+  const stationFirst = layout.stationFirst ?? Math.floor((layout.lanes-count)/2);
+  const trackReplacement = {itemId:track.id,from,to,sourceFirst,stationFirst};
+  if (!length) return {...section,length,curvePercent:0,trackReplacement};
+  const dense = [section.points[0]];
+  for (let i = 1; i < section.points.length; i++) {
+    const a = section.points[i-1];
+    const b = section.points[i];
+    const steps = Math.max(1,Math.ceil(distance(a,b)/Math.max(5,length/240)));
+    for (let step = 1; step <= steps; step++) dense.push(interpolatePoint(a,b,step/steps));
+  }
+  const crossSection = stationCrossSection(layout);
+  const sourceCenter = (sourceFirst+(count-1)/2-(track.lanes-1)/2)*trackSpacing;
+  const stationCenter = (crossSection.tracks[stationFirst]+crossSection.tracks[stationFirst+count-1])/2;
+  const [centerline] = pathsAtOffsets(dense,[sourceCenter-stationCenter]);
+  const geometry = stationTracks({points:centerline,halfTurn:0,radius:Infinity,
+    curvePercent:trackCurvePercent(section)},[],[],layout);
+  return {...geometry,trackReplacement};
+}
+
+export function tracksWithStationReplacements(tracks,stations) {
+  const cuts = new Map();
+  for (const station of stations) {
+    const cut = station.trackReplacement;
+    if (!cut) continue;
+    if (!cuts.has(cut.itemId)) cuts.set(cut.itemId,[]);
+    cuts.get(cut.itemId).push({...cut,station});
+  }
+  if (!cuts.size) return tracks;
+  return tracks.flatMap(track => {
+    const ranges = cuts.get(track.id);
+    if (!ranges) return [track];
+    const fragments = [];
+    let previous;
+    for (const cut of ranges.sort((a,b) => a.from-b.from)) {
+      cut.targets = parallelTrackPaths(cut.station);
+      const count = Math.min(track.lanes,cut.station.lanes);
+      cut.sourceFirst ??= Math.floor((track.lanes-count)/2);
+      cut.stationFirst ??= Math.floor((cut.station.lanes-count)/2);
+      cut.bypass = replacementBypasses(track,cut,count);
+      const from = previous?.to ?? 0;
+      if (cut.from > from) fragments.push(replacementApproach(track,from,cut.from,previous,cut));
+      for (const [lane,path] of cut.bypass) {
+        fragments.push({...track,id:`${cut.station.id}:bypass:${lane}`,lanes:1,points:path,trackPaths:[path]});
+      }
+      previous = cut;
+    }
+    if (previous.to < 1) fragments.push(replacementApproach(track,previous.to,1,previous));
+    return fragments;
+  });
+}
+
+function replacementBypasses(track,cut,count) {
+  const {tracks,platforms} = stationCrossSection(cut.station);
+  const stationCenter = (tracks[cut.stationFirst]+tracks[cut.stationFirst+count-1])/2;
+  const sourceCenter = (cut.sourceFirst+(count-1)/2-(track.lanes-1)/2)*trackSpacing;
+  const left = Math.min(tracks[0]-trackSpacing,...platforms.map(platform => platform.offset-platform.width/2-1.5));
+  const right = Math.max(tracks.at(-1)+trackSpacing,...platforms.map(platform => platform.offset+platform.width/2+1.5));
+  const bypass = new Map();
+  const original = trackSlice(track,cut.from,cut.to).trackPaths;
+  for (const [lane,path] of original.entries()) {
+    if (lane >= cut.sourceFirst && lane < cut.sourceFirst+count) continue;
+    const relative = (lane-(track.lanes-1)/2)*trackSpacing-sourceCenter+stationCenter;
+    const offset = lane < cut.sourceFirst
+      ? Math.min(relative,left-(cut.sourceFirst-lane-1)*trackSpacing)
+      : Math.max(relative,right+(lane-cut.sourceFirst-count)*trackSpacing);
+    bypass.set(lane,offset === relative ? path : pathsAtOffsets(cut.station.points,[offset])[0]);
+  }
+  return bypass;
+}
+
+function replacementApproach(track,from,to,left,right) {
+  const section = trackSlice(track,from,to);
+  const trackPaths = section.trackPaths.map((path,lane) => {
+    for (const [cut,atStart] of [[left,true],[right,false]]) {
+      if (!cut) continue;
+      const index = lane-cut.sourceFirst;
+      const selected = index >= 0 && index < Math.min(track.lanes,cut.station.lanes);
+      const targetPath = selected ? cut.targets[index+cut.stationFirst] : cut.bypass.get(lane);
+      const target = targetPath.at(atStart ? -1 : 0);
+      const current = path.at(atStart ? 0 : -1);
+      if (current.lat !== target.lat || current.lon !== target.lon) path = moveTrackEnd(path,target,atStart);
+    }
+    return path;
+  });
+  return {...track,...section,trackPaths,id:left ? `${left.station.id}:track-after` : track.id};
+}
+
 function segmentsOverlap(a,b) {
   const tolerance = 1e-5;
   const overlap = axis => Math.min(Math.max(a.start[axis],a.end[axis]),Math.max(b.start[axis],b.end[axis]))
@@ -294,11 +438,14 @@ export function trackSectionGeometry(start, end, lanes, kind = 'track', platform
     }
     const [stationStart,insideStart] = alignedEnd(starts,firstPoint,startInside,true);
     const [stationEnd,insideEnd] = alignedEnd(ends,lastPoint,endInside,false);
-    const centerline = circularSection(stationStart,stationEnd,insideStart,insideEnd,{dense:!!platformLayout});
+    const centerline = layout.customLength
+      ? fixedStationCenterline(stationStart,stationEnd,layout.customLength,lanes <= 4 ? layout.stationTurn ?? 0 : 0)
+      : circularSection(stationStart,stationEnd,insideStart,insideEnd,{dense:!!platformLayout});
     if (platformLayout) {
       const reshapeStart = start.item?.kind === 'track';
       const reshapeEnd = end.item?.kind === 'track';
       const section = stationTracks(centerline,reshapeStart ? [] : starts,reshapeEnd ? [] : ends,layout);
+      if (layout.customLength) section.length = layout.customLength;
       const trackApproaches = [];
       function addApproach(snap,atStart) {
         const mapping = snap.laneMap ?? stationLaneMapping(snap,lanes,atStart);
@@ -488,6 +635,18 @@ function circularSection(start,end,startInside,endInside,{fallbackTurn = 0,dense
     return {lat:start.lat+(uy*x+ux*y)/northScale,lon:start.lon+(ux*x-uy*y)/eastScale};
   });
   return {points,halfTurn,radius:Math.abs(radius),curvePercent};
+}
+
+function fixedStationCenterline(start,aim,length,turnDegrees) {
+  const halfTurn = turnDegrees*radians/2;
+  const chord = halfTurn ? length*Math.sin(halfTurn)/halfTurn : length;
+  const north = aim.lat-start.lat;
+  const east = (aim.lon-start.lon)*Math.cos(start.lat*radians);
+  const distance = Math.hypot(east,north);
+  if (!distance) return circularSection(start,start);
+  const end = offsetPoint(start,0,north/distance*chord);
+  end.lon = start.lon + east/distance*chord/(earthRadius*radians*Math.cos((start.lat+end.lat)/2*radians));
+  return circularSection(start,end,undefined,undefined,{fallbackTurn:halfTurn,dense:!!halfTurn});
 }
 
 export function trackCurvePercent(section) {
