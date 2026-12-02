@@ -350,7 +350,7 @@ function showTutorial() {
   app.replaceChildren(element('section',{class:'launch'},element('h1',{},'Tutorial'),
     element('section',{class:'tool'},div('content stack',
       p('Pick a starting city and create a world. In Build, place two stations, then connect their endpoints with a track. Open Projects to review and build the project.'),
-      p('Drag to pan and scroll to zoom. Detailed offline maps cover 39 large cities. The optional college map add-on adds 74 more locations. Zoom in to see local streets and buildings.'),
+      p('Drag to pan and scroll to zoom. Detailed offline maps cover 39 large cities. The optional college map add-on adds 74 more locations. Select City to see main roads, then zoom in four steps for building footprints. Use Map to toggle buildings or terrain relief.'),
       p('Open Draft stations at the bottom of Stations to see which project each draft belongs to. Draft track and stations dim when you close Build.'),
       p('Double-click built track or stations to delete them with Build closed or in Build’s Delete mode. Remove any saved route dependencies first.'),
       p('Add a diesel train with enough cars for your service and short enough to fit the platforms. Open Routes, add the stations in order, and assign the train to at least one operating period. Run the clock to see service on the map.'),

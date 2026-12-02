@@ -23,6 +23,7 @@ export const landUseStyles = {
 };
 
 const terrainRadius = 18000;
+const cityTerrainEdgeFade = .15;
 const tileExtent = 4096;
 const tilePadding = 128;
 const maxTileReads = 6;
@@ -66,9 +67,28 @@ function releaseTerrain(tile) {
   if (!tile.image) return;
   tile.image.onload = null;
   delete tile.image;
+  delete tile.featheredImage;
 }
 
-function drawTerrain(ctx,tiles,tileSize,origin,zoom,width,height,repaint,enabled) {
+function featherTerrain(image) {
+  const {naturalWidth:width,naturalHeight:height} = image;
+  const canvas = new OffscreenCanvas(width,height);
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(image,0,0);
+  ctx.globalCompositeOperation = 'destination-in';
+  for (const [x,y] of [[width,0],[0,height]]) {
+    const gradient = ctx.createLinearGradient(0,0,x,y);
+    gradient.addColorStop(0,'transparent');
+    gradient.addColorStop(cityTerrainEdgeFade,'black');
+    gradient.addColorStop(1-cityTerrainEdgeFade,'black');
+    gradient.addColorStop(1,'transparent');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0,0,width,height);
+  }
+  return canvas;
+}
+
+function drawTerrain(ctx,tiles,tileSize,origin,zoom,width,height,repaint,enabled,featherEdges = false) {
   const size = tileSize*zoom;
   ctx.save();
   ctx.globalAlpha = .30;
@@ -93,7 +113,10 @@ function drawTerrain(ctx,tiles,tileSize,origin,zoom,width,height,repaint,enabled
         tile.image.src = new URL(`./basemap/${tile.key}-terrain.png`,import.meta.url).href;
       }
     }
-    if (tile.image.naturalWidth) ctx.drawImage(tile.image,left,top,size,size);
+    if (tile.image.naturalWidth) {
+      if (featherEdges) tile.featheredImage ??= featherTerrain(tile.image);
+      ctx.drawImage(tile.featheredImage ?? tile.image,left,top,size,size);
+    }
   }
   ctx.restore();
 }
@@ -138,7 +161,7 @@ function simplifyRoads(roads) {
   });
 }
 
-const buildingFootprintZoom = .24;
+const buildingFootprintZoom = .12;
 
 const {lakes,greatLakes,rivers} = makePaths(nationalData,mercator);
 const publicLandPaths = makePaths(publicLandData,mercator);
@@ -315,7 +338,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, borderS
   const origin = mercator(camera.center);
   if (zoom >= .001) drawTerrain(ctx,corridorTiles,corridorTileSize,origin,zoom,width,height,repaint,layers.terrain !== false);
   else corridorTiles.forEach(releaseTerrain);
-  if (zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false);
+  if (zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false,true);
   else cityTerrain.forEach(releaseTerrain);
   if (zoom >= .008 && showLandUse) drawAirports(ctx,origin,zoom,width,height);
   const nextTiles = new Map();

@@ -68,7 +68,7 @@ app.whenReady().then(async () => {
         terrain.src = await window.railwayMap.readCityTerrain(key);
         await terrain.decode();
         const ctx = new OffscreenCanvas(240,180).getContext('2d');
-        const camera = {center:{lat,lon},zoom:.5};
+        const camera = {center:{lat,lon},zoom:.12};
         for (let attempt = 0; attempt < 100; attempt++) {
           ctx.clearRect(0,0,240,180);
           drawBasemap(ctx,camera,240,180,{terrain:false,roads:true,buildings:true},() => {});
@@ -973,15 +973,15 @@ app.whenReady().then(async () => {
   await waitForZoom();
   await waitForTileReads();
   assert.equal((await mapPixels()).buildings,0,'Building rectangles are omitted at neighborhood zoom');
-  for (let step = 0; step < 2; step++) await click('+','.map-controls');
+  await click('+','.map-controls');
   await waitForZoom();
   await waitForTileReads();
-  assert.ok((await mapPixels()).buildings > 0,'Actual building footprints appear at close zoom');
+  assert.ok((await mapPixels()).buildings > 0,'Building footprints appear at the fourth zoom step from City');
   await toggleLayer('Buildings');
   assert.equal((await mapPixels()).buildings,0,'The Buildings toggle hides close-up footprints');
   await toggleLayer('Buildings');
   assert.ok((await mapPixels()).buildings > 0);
-  for (let step = 0; step < 4; step++) await click('−','.map-controls');
+  for (let step = 0; step < 3; step++) await click('−','.map-controls');
   await waitForZoom();
   await toggleLayer('County borders');
   await toggleLayer('County borders');
