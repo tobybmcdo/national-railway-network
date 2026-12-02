@@ -59,9 +59,9 @@ app.whenReady().then(async () => {
     const offsets = [];
     const ctx = canvas.getContext('2d');
     const drawImage = ctx.drawImage;
-    ctx.drawImage = function (image,x,y) {
-      offsets.push(x);
-      return drawImage.call(this,image,x,y);
+    ctx.drawImage = function (...args) {
+      offsets.push(args[1]);
+      return drawImage.apply(this,args);
     };
     const world = {tracks:[],stations:[],layers:{
       terrain:false,roads:false,buildings:false,water:false,green:false,landUse:false,cities:false,
@@ -93,7 +93,7 @@ app.whenReady().then(async () => {
         drawMap(canvas,{...camera,center:{...center,lon:center.lon+delta}},world,{dragging});
         counts.push(paints);
       }
-      const subpixelDrag = offsets.some(x => !Number.isInteger(x));
+      const pixelAlignedDrag = offsets.every(Number.isInteger);
       const dpiDescriptor = Object.getOwnPropertyDescriptor(window,'devicePixelRatio');
       Object.defineProperty(window,'devicePixelRatio',{configurable:true,value:2});
       try {
@@ -101,7 +101,7 @@ app.whenReady().then(async () => {
           drawMap(canvas,camera,world,{zooming});
           return canvas.width;
         });
-        return {counts,subpixelDrag,pixelWidths};
+        return {counts,pixelAlignedDrag,pixelWidths,dpiPaints:paints-counts.at(-1)};
       } finally {
         if (dpiDescriptor) Object.defineProperty(window,'devicePixelRatio',dpiDescriptor);
         else delete window.devicePixelRatio;
@@ -111,8 +111,8 @@ app.whenReady().then(async () => {
       canvas.remove();
     }
   })()`);
-  assert.deepEqual(backgroundPaints,{counts:[2,4,6,8,10,12,12,14],subpixelDrag:true,pixelWidths:[800,400,800]},
-    'Movement simplifies the basemap, reuses it at fractional offsets, and restores full resolution when settled');
+  assert.deepEqual(backgroundPaints,{counts:[2,4,6,8,8,10,10,12],pixelAlignedDrag:true,pixelWidths:[800,800,800],dpiPaints:2},
+    'Pan copies the basemap at whole device pixels and motion preserves the canvas resolution');
   const decodedTile = await run(`(async () => {
     const {decodeMapTile} = await import('./map-tile-decoder.js');
     const {default:{index}} = await import('./basemap/washington-index.js');
@@ -236,6 +236,41 @@ app.whenReady().then(async () => {
   assert.deepEqual(trackPixels.cityOverTrack,[185,205,218,255],'The city marker draws above a track');
   assert.equal(trackPixels.dots[0][3],0,'Unselected track ends have no marker');
   assert.ok(Math.abs(trackPixels.dots[1][3]-128) <= 1,'The selected endpoint has a translucent marker');
+  const stationLabels = await run(`(async () => {
+    const {drawMap} = await import('./map.js');
+    const {createProjection} = await import('./geometry.js');
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed;left:-1000px;width:520px;height:180px';
+    document.body.append(canvas);
+    try {
+      const camera = {center:{lat:38.9072,lon:-77.0369},zoom:.024};
+      const {unproject} = createProjection(camera.center,camera.zoom,520,180);
+      const station = (id,name,y) => ({id,name,kind:'station',lanes:1,
+        points:[unproject({x:255,y}),unproject({x:265,y})]});
+      const ctx = canvas.getContext('2d');
+      const labels = [];
+      ctx.fillText = function(name,x,y) {
+        labels.push({name,x,y,font:this.font,width:this.measureText(name).width});
+      };
+      drawMap(canvas,camera,{tracks:[],stations:[station('a','First Station',90),station('b','Second Station',95)],
+        routes:[{letter:'A',color:'#ff0000',shape:'Circle',stops:['a']}],layers:{terrain:false}});
+      return labels;
+    } finally {
+      canvas.remove();
+    }
+  })()`);
+  const firstStationLabel = stationLabels.find(label => label.name === 'First Station');
+  const secondStationLabel = stationLabels.find(label => label.name === 'Second Station');
+  const stationRouteIcon = stationLabels.find(label => label.name === 'A');
+  assert.ok(firstStationLabel && secondStationLabel && stationRouteIcon,'Station labels and the assigned route icon appear');
+  assert.ok(firstStationLabel.y > 95 || firstStationLabel.x+firstStationLabel.width < 255,
+    'The station name avoids the city label above and to its right');
+  assert.ok(Math.abs(firstStationLabel.y-secondStationLabel.y) >= 18 ||
+    firstStationLabel.x+firstStationLabel.width < secondStationLabel.x ||
+    secondStationLabel.x+secondStationLabel.width < firstStationLabel.x,'Nearby station labels do not overlap');
+  assert.equal(stationRouteIcon.y,firstStationLabel.y);
+  assert.ok(stationRouteIcon.x > firstStationLabel.x+firstStationLabel.width);
+  assert.match(stationRouteIcon.font,/8px/);
   assert.ok(await run(`(async () => {
     const {drawMap} = await import('./map.js');
     const {createProjection} = await import('./geometry.js');
@@ -257,7 +292,7 @@ app.whenReady().then(async () => {
       const stroke = ctx.stroke;
       const fillText = ctx.fillText;
       ctx.stroke = function (path) {
-        strokes.push([this.strokeStyle,this.getLineDash(),this.lineCap]);
+        strokes.push([this.strokeStyle,this.getLineDash(),this.lineCap,this.lineWidth]);
         return stroke.call(this,path);
       };
       ctx.fillText = function (...args) {
@@ -269,6 +304,7 @@ app.whenReady().then(async () => {
       drawMap(canvas,{...camera,zoom:.5},{tracks,stations:[],layers:{cities:false,terrain:false}});
       drawMap(canvas,{...camera,zoom:.05},{tracks,stations:[],layers:{cities:false,terrain:false}});
       const backings = strokes.filter(([color]) => color === '#18212b');
+      const elevatedEdges = strokes.filter(([color]) => color === '#bdd9ea');
       const angledLabel = labels.some(({text,font,slope}) => text === 'Elevated · 3R' &&
         font === '8px system-ui' && Math.abs(slope-.2) < .001);
       const jointLabel = labels.some(({text}) => text === 'HV ↔ LV');
@@ -277,7 +313,8 @@ app.whenReady().then(async () => {
         strokes.some(([color,dash,cap]) => color === '#beb0d3' && cap === 'butt' &&
           dash[0] === 1.75 && Math.abs(dash[1]-1.4) < .001) &&
         backings.length === 9 && backings.every(([,dash]) => dash.length === 0) &&
-        strokes.some(([color]) => color === '#9aaab5');
+        elevatedEdges.length === 3 && elevatedEdges.every((edge,index) =>
+          Math.abs(edge[3]-backings[index*3][3]-[4,2.75,1.625][index]) < .001);
       drawMap(canvas,camera,{tracks,stations:[],layers:{cities:false,terrain:false,trackLabels:false}});
       return tunnelStyles && angledLabel && jointLabel && !labels.some(({text}) => text === 'Elevated · 3R' || text === 'HV ↔ LV');
     } finally { canvas.remove(); }
@@ -683,9 +720,9 @@ app.whenReady().then(async () => {
     let paints = 0;
     const ctx = canvas.getContext('2d');
     const drawImage = ctx.drawImage;
-    const scales = [];
+    const composites = [];
     ctx.drawImage = function (...args) {
-      if (args.length === 5 && args[0] instanceof OffscreenCanvas) scales.push(args[3]/args[0].width);
+      if (args[0] instanceof OffscreenCanvas) composites.push(args[3]/args[0].width);
       return drawImage.apply(this,args);
     };
     OffscreenCanvas.prototype.getContext = function (...args) {
@@ -699,17 +736,17 @@ app.whenReady().then(async () => {
         }));
       }
       await new Promise(requestAnimationFrame);
-      const firstFrame = {paints,scales:scales.length};
-      for (let frame = 0; frame < 24 && paints < 2; frame++) await new Promise(requestAnimationFrame);
-      return {firstFrame,frames:new Set(scales).size,paints};
+      const firstFrame = {paints,composites:composites.length};
+      for (let frame = 0; frame < 60 && canvas.classList.contains('zooming'); frame++) await new Promise(requestAnimationFrame);
+      return {firstFrame,fullResolution:composites.every(scale => scale <= 1),paints};
     } finally {
       OffscreenCanvas.prototype.getContext = getContext;
       ctx.drawImage = drawImage;
     }
   })()`);
-  assert.deepEqual(wheelPaints.firstFrame,{paints:0,scales:2},
-    'Wheel events start zooming on the next frame using the cached basemap and labels');
-  assert.ok(wheelPaints.frames > 1 && wheelPaints.paints >= 2,JSON.stringify(wheelPaints));
+  assert.deepEqual(wheelPaints.firstFrame,{paints:0,composites:2},
+    'Wheel events start zooming with the cached basemap and labels');
+  assert.ok(wheelPaints.fullResolution && wheelPaints.paints === 2,JSON.stringify(wheelPaints));
   await click('City','.map-controls');
   assert.equal(await hasOverview('#viewport canvas'), false, 'City button opens the local construction view');
   await click('U.S.','.map-controls');

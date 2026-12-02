@@ -8,6 +8,7 @@ const levels = [
   {minZoom:.08,load:() => import('./basemap/us-boundaries-detail.js')},
 ];
 const cachedPaths = new WeakMap();
+const coastGroups = new WeakMap();
 
 function paths(data) {
   if (!cachedPaths.has(data)) {
@@ -38,7 +39,26 @@ export function boundariesForZoom(zoom,onLoad) {
     }).catch(error => console.error('Could not load offline borders',error));
   }
   const {data} = levels.findLast(level => level.data && zoom >= level.minZoom);
-  return {land:paths(data.land),countries,states:data.states,counties:data.counties};
+  return {land:paths(data.land),coast:coastGroups.get(data.land) ?? groupCoast(data.land),
+    countries,states:data.states,counties:data.counties};
+}
+
+function groupCoast(paths) {
+  const groups = paths.map(path => {
+    let x = path[0], y = path[1];
+    let left = x, right = x, top = y, bottom = y;
+    for (let i = 2; i < path.length; i += 2) {
+      x += path[i];
+      y += path[i+1];
+      left = Math.min(left,x);
+      right = Math.max(right,x);
+      top = Math.min(top,y);
+      bottom = Math.max(bottom,y);
+    }
+    return [left,top,right,bottom,[path]];
+  });
+  coastGroups.set(paths,groups);
+  return groups;
 }
 
 export function boundaryLabelAnchors(groups,x,y,width,height,zoom) {
@@ -74,12 +94,12 @@ export function boundaryLabelAnchors(groups,x,y,width,height,zoom) {
   return [...anchors.values()].sort((a,b) => a.score-b.score);
 }
 
-export function strokeBoundaryGroups(ctx, groups, x, y, width, height, zoom) {
+export function strokeBoundaryGroups(ctx, groups, x, y, width, height, zoom, segments) {
   // Clip before stroking so the canvas only dashes nearby geometry.
   const padding = 16;
   const halfWidth = (width/2+padding)/zoom;
   const halfHeight = (height/2+padding)/zoom;
-  const visible = new Path2D();
+  const visible = ctx ? new Path2D() : null;
   for (const [left,top,right,bottom,data] of groups) {
     if (left > x+halfWidth || right < x-halfWidth || top > y+halfHeight || bottom < y-halfHeight) continue;
     for (const coordinates of data) {
@@ -94,8 +114,11 @@ export function strokeBoundaryGroups(ctx, groups, x, y, width, height, zoom) {
         const start = Math.max(0,xStart,yStart);
         const end = Math.min(1,xEnd,yEnd);
         if (start < end) {
-          if (!connected || start > 0) visible.moveTo(px+start*dx,py+start*dy);
-          visible.lineTo(px+end*dx,py+end*dy);
+          const x1 = px+start*dx, y1 = py+start*dy;
+          const x2 = px+end*dx, y2 = py+end*dy;
+          if (!connected || start > 0) visible?.moveTo(x1,y1);
+          visible?.lineTo(x2,y2);
+          segments?.push([x1,y1,x2,y2]);
         }
         connected = start < end && end === 1;
         px += dx;
@@ -103,7 +126,23 @@ export function strokeBoundaryGroups(ctx, groups, x, y, width, height, zoom) {
       }
     }
   }
-  ctx.stroke(visible);
+  ctx?.stroke(visible);
+}
+
+export function borderIntersectsLabel(segments,x,y,halfWidth,halfHeight,angle = 0) {
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const extentX = Math.abs(cos)*halfWidth+Math.abs(sin)*halfHeight;
+  const extentY = Math.abs(sin)*halfWidth+Math.abs(cos)*halfHeight;
+  for (const [x1,y1,x2,y2] of segments) {
+    if (Math.max(x1,x2) < x-extentX || Math.min(x1,x2) > x+extentX ||
+        Math.max(y1,y2) < y-extentY || Math.min(y1,y2) > y+extentY) continue;
+    const u = (x1-x)*cos+(y1-y)*sin, v = -(x1-x)*sin+(y1-y)*cos;
+    const du = (x2-x1)*cos+(y2-y1)*sin, dv = -(x2-x1)*sin+(y2-y1)*cos;
+    const [uStart,uEnd] = segmentRange(u,du,-halfWidth,halfWidth);
+    const [vStart,vEnd] = segmentRange(v,dv,-halfHeight,halfHeight);
+    if (Math.max(0,uStart,vStart) <= Math.min(1,uEnd,vEnd)) return true;
+  }
+  return false;
 }
 
 function segmentRange(origin,delta,min,max) {

@@ -1,47 +1,86 @@
 import {distance, mercator, offsetPoint} from './geometry.js';
 import {geographyLayers} from './geography-layers.js';
 import places from './basemap/geo-places-index.js';
+import localStreets from './basemap/street-names-15-index.js';
+import regionalStreets from './basemap/street-names-12-index.js';
 
 const {bundle,tileZoom} = geographyLayers.places;
 const worldEdge = mercator({lat:0,lon:180}).x;
-const tileWidth = 2*worldEdge/2**tileZoom;
 const placeRadius = 500;
+const streetRadius = 35;
+const genericArea = /^(?:downtown|city cent(?:er|re)|central business district)(?:\s|$)/i;
+export const unnamedStation = 'Station';
+export const legacyCoordinateName = /^\d{1,2}\.\d{3}°[NS] \d{1,3}\.\d{3}°[EW](?: \d+)?$/;
 
-function nearbyTileIds(point) {
+function nearbyTiles(point,radius,zoom,index) {
   if (Math.abs(point.lat) > 85) return [];
-  const north = offsetPoint(point,-placeRadius,placeRadius);
-  const south = offsetPoint(point,placeRadius,-placeRadius);
+  const tileWidth = 2*worldEdge/2**zoom;
+  const north = offsetPoint(point,-radius,radius);
+  const south = offsetPoint(point,radius,-radius);
   const upper = mercator(north);
   const lower = mercator(south);
   const ids = [];
   for (let y = Math.floor((worldEdge-upper.y)/tileWidth); y <= Math.floor((worldEdge-lower.y)/tileWidth); y++) {
     for (let x = Math.floor((worldEdge+upper.x)/tileWidth); x <= Math.floor((worldEdge+lower.x)/tileWidth); x++) {
       const id = `${x},${y}`;
-      if (places.index[id]) ids.push(id);
+      if (index[id]) ids.push({id,x,y,tileWidth});
     }
   }
   return ids;
 }
 
-export async function stationAreaName(point,readTile) {
-  const tiles = await Promise.allSettled(nearbyTileIds(point).map(async id => {
-    const bytes = await readTile(bundle,id);
+async function nearbyData(point,radius,zoom,index,bundle,readTile) {
+  const tiles = await Promise.allSettled(nearbyTiles(point,radius,zoom,index).map(async tile => {
+    const bytes = await readTile(bundle,tile.id);
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return (await new Response(stream).json()).labels ?? [];
+    return {...tile,data:await new Response(stream).json()};
   }));
+  return tiles.flatMap(tile => tile.status === 'fulfilled' ? [tile.value] : []);
+}
+
+async function nearbyStreet(point,zoom,index,readTile) {
+  const tiles = await nearbyData(point,streetRadius,zoom,index,`street-names-${zoom}`,readTile);
+  const projected = mercator(point);
+  const metersPerProjectedMeter = Math.cos(point.lat*Math.PI/180);
+  let closest;
+  let bestDistance = streetRadius;
+  for (const {x,y,tileWidth,data} of tiles) {
+    const unitsPerMeter = 4096/tileWidth;
+    const px = ((projected.x+worldEdge)/tileWidth-x)*4096;
+    const py = ((worldEdge-projected.y)/tileWidth-y)*4096;
+    for (const [name,...line] of data.namedStreets ?? []) {
+      for (let i = 2; i < line.length; i += 2) {
+        const dx = line[i]-line[i-2];
+        const dy = line[i+1]-line[i-1];
+        const fromX = px-line[i-2];
+        const fromY = py-line[i-1];
+        const lengthSquared = dx*dx+dy*dy;
+        const fraction = lengthSquared ? Math.max(0,Math.min(1,(fromX*dx+fromY*dy)/lengthSquared)) : 0;
+        const separation = Math.hypot(fromX-dx*fraction,fromY-dy*fraction)*metersPerProjectedMeter/unitsPerMeter;
+        if (separation >= bestDistance) continue;
+        bestDistance = separation;
+        closest = name;
+      }
+    }
+  }
+  return closest;
+}
+
+export async function stationAreaName(point,readTile) {
+  const street = await nearbyStreet(point,15,localStreets.index,readTile)
+    ?? await nearbyStreet(point,12,regionalStreets.index,readTile);
+  if (street) return street;
+  const tiles = await nearbyData(point,placeRadius,tileZoom,places.index,bundle,readTile);
   let closest;
   let bestScore = Infinity;
-  for (const tile of tiles) {
-    if (tile.status !== 'fulfilled') continue;
-    for (const [name,lon,lat,population,type] of tile.value) {
+  for (const {data} of tiles) {
+    for (const [name,lon,lat,population,type] of data.labels ?? []) {
+      if (!name || genericArea.test(name) || (type === 'place' && population >= 35000)) continue;
       const separation = distance(point,{lat,lon});
-      if (!name || separation > placeRadius) continue;
-      // A city center can share a label point with a more specific nearby neighborhood.
-      const score = separation + (type === 'place' && population >= 35000 ? 350 : 0);
-      if (score >= bestScore) continue;
-      bestScore = score;
+      if (separation > placeRadius || separation >= bestScore) continue;
+      bestScore = separation;
       closest = name;
     }
   }
-  return closest ?? `${Math.abs(point.lat).toFixed(3)}°${point.lat < 0 ? 'S' : 'N'} ${Math.abs(point.lon).toFixed(3)}°${point.lon < 0 ? 'W' : 'E'}`;
+  return closest ?? unnamedStation;
 }

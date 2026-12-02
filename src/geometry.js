@@ -29,6 +29,28 @@ export function elevationProfile(points,elevationMeters,endElevationMeters) {
   return {elevationMeters,endElevationMeters,grade:rise === 0 ? 0 : 100*rise/length,
     elevation:elevationType(elevationMeters+rise/2)};
 }
+
+export function elevationStyleSections(start, end) {
+  const sections = [];
+  const fadeSteps = 8;
+  const thresholds = [0,1];
+  for (let step = 0; step <= fadeSteps; step++) {
+    const height = atGradeTolerance+(elevationClearance-atGradeTolerance)*step/fadeSteps;
+    for (const level of [-height,height]) {
+      const fraction = (level-start)/(end-start);
+      if (fraction > 0 && fraction < 1) thresholds.push(fraction);
+    }
+  }
+  thresholds.sort((a,b) => a-b);
+  for (let index = 1; index < thresholds.length; index++) {
+    const from = thresholds[index-1];
+    const to = thresholds[index];
+    const height = start+(end-start)*(from+to)/2;
+    const strength = Math.max(0,Math.min(1,(Math.abs(height)-atGradeTolerance)/(elevationClearance-atGradeTolerance)));
+    sections.push({from,to,tunnel:height < 0 ? strength : 0,elevated:height > 0 ? strength : 0});
+  }
+  return sections;
+}
 export const minimumCurveRadius = 100;
 export const stationPlatformWidths = Object.freeze({normal:4.5,narrow:2.5,wide:7});
 const maximumStationTurn = Math.PI / 2;

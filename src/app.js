@@ -6,11 +6,11 @@ import {
   trackTypes, trainModel, trainTypeKey, validateConstructionItem, validateTrackConnections, validStationLength,
 } from './railway.js';
 import { formatLength, formatSpeed, mapScaleBars } from './units.js';
-import { stationAreaName } from './station-names.js';
+import { legacyCoordinateName, stationAreaName, unnamedStation } from './station-names.js';
 import { allStations, nearbyStationGroup, stationGroups } from './station-groups.js';
 import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverOnTrack, elevationAt, elevationNames, elevationProfile, elevationType, mercator, geographic, maximumGrade, stationLaneMapping, stationOnTrack, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches, validateElevationClearance } from './geometry.js';
 import { compileServices, demandLevels, demandServicesFor, getActiveTrains, maximumServiceTrains, periodIsActive, validateRoute } from './simulation.js';
-import { drawMap, drawRouteSymbol, layerOptions, railPowerStyles, stationPlatformStyles } from './map.js';
+import { drawMap, drawRouteSymbol, elevatedTrackEdgeColor, layerOptions, railPowerStyles, stationPlatformStyles } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
 import { boundaryLayers, mapLayerEnabled } from './geography-layers.js';
 import { findToolPosition, toolGap } from './tool-layout.js';
@@ -168,6 +168,7 @@ function repeatOnHold(button,invoke) {
   button.addEventListener('pointerdown',event => {
     if (!event.isPrimary || event.button !== 0 || button.disabled) return;
     repeated = false;
+    button.setPointerCapture(event.pointerId);
     const hold = new AbortController();
     let timer;
     function stop() {
@@ -189,6 +190,9 @@ function repeatOnHold(button,invoke) {
         if (release.pointerId === event.pointerId) stop();
       },options);
     }
+    button.addEventListener('lostpointercapture',release => {
+      if (release.pointerId === event.pointerId) stop();
+    },options);
     window.addEventListener('blur',stop,options);
     timer = setTimeout(repeat,350);
   });
@@ -346,7 +350,9 @@ function showTutorial() {
   app.replaceChildren(element('section',{class:'launch'},element('h1',{},'Tutorial'),
     element('section',{class:'tool'},div('content stack',
       p('Pick a starting city and create a world. In Build, place two stations, then connect their endpoints with a track. Open Projects to review and build the project.'),
-      p('Drag to pan and scroll to zoom. The map simplifies while it moves and restores detail when it settles.'),
+      p('Drag to pan and scroll to zoom. Roads and buildings stay visible during movement where the map has local detail.'),
+      p('Open Draft stations at the bottom of Stations to see which project each draft belongs to. Draft track and stations dim when you close Build.'),
+      p('Double-click built track or stations to delete them with Build closed or in Build’s Delete mode. Remove any saved route dependencies first.'),
       p('Add a diesel train with enough cars for your service and short enough to fit the platforms. Open Routes, add the stations in order, and assign the train to at least one operating period. Run the clock to see service on the map.'),
       action('Back',home)))));
 }
@@ -409,6 +415,12 @@ function showUS(schedule = repaint) {
 function startWorld(id, value, view) {
   slot = id;
   world = value;
+  const renamed = new Map();
+  for (const station of allStations(world)) {
+    if (!legacyCoordinateName.test(station.name)) continue;
+    if (!renamed.has(station.name)) renamed.set(station.name,availableStationName(unnamedStation));
+    station.name = renamed.get(station.name);
+  }
   for (const item of [...world.tracks,...world.stations,...world.projects.flatMap(project => project.items)]) {
     if (item.elevationMeters == null) Object.assign(item,elevationProfile(item.points,elevationAt(item),elevationAt(item)));
     else item.elevation = elevationType(elevationAt(item,.5));
@@ -467,6 +479,7 @@ function startWorld(id, value, view) {
 function trackKeyView() {
   const keyItem = (name,attributes,color) => {
     const swatch = element('span',{class:'track-key-swatch','aria-hidden':'true',...attributes});
+    if (attributes?.['data-elevation'] === 'elevated') swatch.style.setProperty('--elevated-track-edge',elevatedTrackEdgeColor);
     if (color) swatch.style.color = color;
     return element('small',{},swatch,name);
   };
@@ -525,16 +538,15 @@ function repaint(fromFrame = false) {
     const onDuty = periodIsActive(entry.period,moment);
     if (!current.has(entry.route.id) || onDuty) current.set(entry.route.id,entry);
   }
+  const visibleDraft = windows.has('Build') ? activeDraft() : undefined;
   const view = drawMap(canvas,camera,world,{
     repaint,
     dragging:mapDragging,
     zooming:!!zoomMotion,
-    drafts:activeDraft()?.items,preview,anchor:placement?.editTarget?.point ?? placement?.start?.trackPosition?.point ??
+    drafts:visibleDraft?.items,preview,anchor:placement?.editTarget?.point ?? placement?.start?.trackPosition?.point ??
       hoveredConnection?.trackPosition?.point ?? (placement?.start?.laneMap ? undefined : placement?.start?.point),
     laneConnections:[placement?.start,placement?.end,hoveredConnection].filter(snap => snap?.laneMap),
-    inactiveDrafts:windows.has('Build')
-      ? world.projects.flatMap(project => project.id === selectedProject ? [] : project.items)
-      : [],
+    inactiveDrafts:world.projects.flatMap(project => project === visibleDraft ? [] : project.items),
     routes:[...current.values()],
     trains:mapLayerEnabled(world.layers,'trains') ? getActiveTrains(schedules,world.clock) : [],
   });
@@ -593,6 +605,8 @@ function bindMap() {
   mapDragging = false;
   finishZoom();
   let down;
+  let previousDeleteTarget;
+  let deleteTarget;
   function mouse(event) {
     const rect = canvas.getBoundingClientRect();
     return {x:event.clientX-rect.left,y:event.clientY-rect.top};
@@ -665,13 +679,36 @@ function bindMap() {
     } else queuePreview(point);
   });
   canvas.addEventListener('pointerup',async event => {
-    const shouldPlace = down && !down.moving && placement;
+    const clicked = down && !down.moving;
+    const point = clicked ? mapPosition(mouse(event)) : undefined;
+    previousDeleteTarget = deleteTarget;
+    deleteTarget = undefined;
     if (down?.moving) panTo(mouse(event));
     mapDragging = false;
     down = null;
-    if (shouldPlace) {
-      try { await place(mapPosition(mouse(event))); } catch (error) { tell(error.message,true); }
+    if (!clicked) return;
+    try {
+      if (!placement || placement.kind === 'delete') {
+        const draft = placement ? activeDraft() : undefined;
+        const item = mapDeleteTarget(point,draft);
+        if (draft?.items.some(candidate => candidate.id === item?.id)) {
+          removeDraftItem(draft,item);
+          tell('Removed from the draft.',true);
+        } else {
+          deleteTarget = item?.id;
+        }
+      } else {
+        await place(point);
+      }
+    } catch (error) {
+      tell(error.message,true);
     }
+  });
+  canvas.addEventListener('dblclick',event => {
+    if (event.button !== 0 || (placement && placement.kind !== 'delete') ||
+        !deleteTarget || deleteTarget !== previousDeleteTarget) return;
+    try { removeBuiltItem(deleteTarget); } catch (error) { tell(error.message,true); }
+    previousDeleteTarget = deleteTarget = undefined;
   });
   function hidePreview() {
     if (placement?.end) return;
@@ -683,6 +720,7 @@ function bindMap() {
     const wasDragging = mapDragging;
     mapDragging = false;
     down = null;
+    previousDeleteTarget = deleteTarget = undefined;
     hidePreview();
     if (wasDragging) queueRepaint();
   });
@@ -774,7 +812,7 @@ function updatePlacement() {
   canvas.classList.toggle('placing',!!placement);
   hint.hidden = !placement;
   if (placement) {
-    const message = placement.kind === 'delete' ? 'Click a track or station in the selected draft to delete it.'
+    const message = placement.kind === 'delete' ? 'Click a draft track or station, or double-click a built track or station to delete it.'
       : placement.kind === 'edit' ? 'Click built track, a station, or an item in the selected draft to edit it.'
       : placement.kind === 'crossover' ? 'Hover over multi-track rail to preview a crossover. Click to place it.'
       : placement.end ? 'Choose the track connections in Build.'
@@ -816,15 +854,6 @@ function place(point) {
     placement.editTarget = {id:item.id,point,projectId:drafts.some(candidate => candidate.id === item.id) ? draft.id : undefined};
     refresh('Build');
     updatePlacement();
-    return;
-  }
-  if (placement.kind === 'delete') {
-    const draft = activeDraft();
-    const items = draft?.items ?? [];
-    const item = closestInfrastructure(point,tracksWithStationApproaches(items,items),10/camera.zoom);
-    if (!item) throw new Error('Click a track or station in the selected draft.');
-    removeDraftItem(draft,item);
-    tell('Removed from the draft.',true);
     return;
   }
   if (placement.kind === 'crossover') {
@@ -972,6 +1001,43 @@ function removeDraftItem(project,item) {
   for (const tool of ['Projects','Stations','Routes']) refresh(tool);
   repaint();
 }
+function mapDeleteTarget(point,draft) {
+  const items = draft?.items ?? [];
+  const tracks = tracksWithStationApproaches([
+    ...(mapLayerEnabled(world.layers,'tracks') ? world.tracks : []),
+    ...items.filter(item => item.kind === 'track'),
+  ],items);
+  const stations = world.stations.filter(() => mapLayerEnabled(world.layers,'stationFootprints') ||
+    mapLayerEnabled(world.layers,'stationNames'));
+  return closestInfrastructure(point,[...tracks,...stations,...items.filter(item => item.kind === 'station')],10/camera.zoom);
+}
+function removeBuiltItem(id) {
+  const station = world.stations.find(item => item.id === id);
+  const removedIds = new Set([id,...world.tracks.filter(item => item.crossover?.itemId === id).map(item => item.id)]);
+  for (const {items} of world.projects) {
+    if (items.some(item => removedIds.has(item.trackReplacement?.itemId) || removedIds.has(item.crossover?.itemId) ||
+      item.trackApproaches?.some(approach => removedIds.has(approach.itemId)))) {
+      throw new Error('Remove the dependent draft construction before deleting this track.');
+    }
+  }
+  if (station && world.routes.some(route => route.stops.includes(id) ||
+    [...Object.values(route.services ?? {}),...Object.values(route.demandServices ?? {})]
+      .some(service => service?.stops?.includes(id)))) {
+    throw new Error('Remove this station from its saved routes before deleting it.');
+  }
+  const tracks = world.tracks.filter(item => !removedIds.has(item.id));
+  const stations = world.stations.filter(item => item.id !== id);
+  let services;
+  try { services = compileServices({...world,tracks,stations}); }
+  catch { throw new Error('Deleting this infrastructure would break a saved route.'); }
+  editConstruction(() => {
+    Object.assign(world,{tracks,stations});
+    schedules = services;
+  },{built:true});
+  for (const tool of ['Build','Projects','Stations','Routes']) refresh(tool);
+  repaint();
+  tell(station ? 'Station deleted.' : 'Track deleted.',true);
+}
 function refresh(name) { windows.get(name)?.render(); }
 
 function constructionSnapshot() {
@@ -1082,7 +1148,7 @@ function closeTool(name) {
   if ((name === 'Build' && !placement?.customLength) || (name === 'Stations' && placement?.customLength)) {
     placement = null;
     cancelPlacement();
-  }
+  } else if (name === 'Build') repaint();
   if (windows.size) limitToolResize();
 }
 function fitTool(panel, occupied, bounds, preferred) {
@@ -1288,6 +1354,7 @@ function openTool(name) {
   limitToolResize();
   toolResize.observe(panel);
   render();
+  if (name === 'Build') repaint();
 }
 function tabs(names, selected, change) {
   return div('tabs',names.map(name => action(name,() => change(name),{active:selected === name})));
@@ -1841,8 +1908,20 @@ function stationView(state,render) {
     state.creatingCustom = true;
     render();
   },{primary:true});
-  if (!world.stations.length) return [create,p('Build a project with stations to see them here.'),action('Open Build',() => openTool('Build'))];
   const groups = stationGroups(world);
+  const draftRows = world.projects.flatMap(project => project.items.filter(item => item.kind === 'station').map(station =>
+    div('entry',div('',element('strong',{},groups.get(station.id)?.name ?? station.name ?? 'Unnamed station'),
+      small(`Project: ${project.name}`)))));
+  const drafts = element('details',{class:'station-drafts',open:state.draftStationsOpen ? '' : null},
+    element('summary',{},'Draft stations'),div('stack',draftRows.length ? draftRows : p('No draft stations.')));
+  drafts.addEventListener('toggle',() => {
+    const panel = drafts.closest('.tool');
+    if (!panel?.isConnected) return;
+    state.draftStationsOpen = drafts.open;
+    if (drafts.open) fitToolContent(panel);
+  });
+  if (!world.stations.length) return [create,p('Build a project with stations to see them here.'),
+    action('Open Build',() => openTool('Build')),drafts];
   const builtByGroup = new Map();
   for (const station of world.stations) {
     const group = groups.get(station.id);
@@ -1861,7 +1940,7 @@ function stationView(state,render) {
   }
   return [create,...[...builtByGroup].map(([group,stations]) => stations.length === 1 ? stationRow(stations[0],group.name)
     : element('section',{class:'stack'},title(group.name),
-      ...stations.map((station,index) => stationRow(station,`Section ${index+1}`))))];
+      ...stations.map((station,index) => stationRow(station,`Section ${index+1}`)))),drafts];
 }
 function routeColorsKey() {
   return `route-colors:${world.id}`;

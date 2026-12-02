@@ -27,8 +27,8 @@ function roadLayer(kind,detail) {
   return null;
 }
 const [mode,...indexes] = process.argv.slice(2);
-if (!['vectors','regional','airports','terrain','corridors','national','public-land'].includes(mode)) {
-  throw Error('Specify vectors, regional, airports, terrain, corridors, national, or public-land.');
+if (!['vectors','regional','street-names','airports','terrain','corridors','national','public-land'].includes(mode)) {
+  throw Error('Specify vectors, regional, street-names, airports, terrain, corridors, national, or public-land.');
 }
 const selected = indexes.length ? indexes.map(Number) : cities.map((_city,index) => index);
 await mkdir(directory,{recursive:true});
@@ -40,9 +40,10 @@ function tilePosition(lon,lat,zoom) {
   return [Math.floor((x/circumference+.5)*tileCount),Math.floor((.5-y/circumference)*tileCount)];
 }
 
-async function vectorData(city,key) {
+async function vectorData(city,key,regionalStreets = false) {
   const airportsOnly = mode === 'airports';
-  const regional = mode === 'regional' || airportsOnly;
+  const streetsOnly = mode === 'street-names';
+  const regional = mode === 'regional' || airportsOnly || regionalStreets;
   const zoom = regional ? 12 : 15;
   const longitudeSpan = regional ? .65 : .06;
   const latitudeSpan = regional ? .5 : .048;
@@ -78,7 +79,7 @@ async function vectorData(city,key) {
     const [left,top] = tilePosition(west,north,zoom);
     const [right,bottom] = tilePosition(east,south,zoom);
     const tiles = [];
-    const counts = airportsOnly ? {airports:0}
+    const counts = streetsOnly ? {namedStreets:0} : airportsOnly ? {airports:0}
       : {roads:0,mainRoads:0,roadLinks:0,accessRoads:0,buildings:0,green:0,water:0,streams:0,commercial:0,schools:0,hospitals:0};
     for (let y = top; y <= bottom; y++) {
       for (let x = left; x <= right; x++) {
@@ -86,13 +87,24 @@ async function vectorData(city,key) {
         if (!result) continue;
         const tile = new VectorTile(new PbfReader(new Uint8Array(result.data)));
         const paths = Object.fromEntries(Object.keys(counts).map(layer => [layer,[]]));
-        for (const name of airportsOnly ? ['landuse'] : ['roads','buildings','landuse','natural','water','physical_line']) {
+        for (const name of streetsOnly ? ['roads'] : airportsOnly ? ['landuse'] : ['roads','buildings','landuse','natural','water','physical_line']) {
           const layer = tile.layers[name];
           if (!layer) continue;
           for (let index = 0; index < layer.length; index++) {
             const feature = layer.feature(index);
             const kind = feature.properties['pmap:kind'];
             const detail = feature.properties['pmap:kind_detail'];
+            if (streetsOnly) {
+              const street = feature.properties.name;
+              if (!street || feature.type !== 2 || kind === 'highway' || !['roads','mainRoads'].includes(roadLayer(kind,detail))) continue;
+              for (const line of feature.loadGeometry()) {
+                if (line.length < 2) continue;
+                paths.namedStreets.push([street,...line.flatMap(point => [
+                  Math.round(point.x*4096/feature.extent),Math.round(point.y*4096/feature.extent),
+                ])]);
+              }
+              continue;
+            }
             const target = airportsOnly ? (feature.type === 3 && kind === 'aerodrome' ? 'airports' : null)
               : name === 'buildings' && feature.type === 3 ? 'buildings'
               : name === 'roads' && feature.type === 2 ? roadLayer(kind,detail)
@@ -110,10 +122,11 @@ async function vectorData(city,key) {
             counts[target]++;
           }
         }
-        if (!airportsOnly || paths.airports.length) tiles.push({x,y,paths});
+        if (streetsOnly ? paths.namedStreets.length : !airportsOnly || paths.airports.length) tiles.push({x,y,paths});
       }
     }
     const snapshot = meta['planetiler:osm:osmosisreplicationtime'];
+    if (streetsOnly) return {tiles,snapshot};
     if (airportsOnly) {
       if (!counts.airports) throw Error(`Missing airport boundaries for ${city.name}.`);
       console.log(city.name,counts);
@@ -215,6 +228,22 @@ async function publicLandData() {
 
 if (mode === 'national') await nationalData();
 else if (mode === 'public-land') await publicLandData();
+else if (mode === 'street-names') {
+  for (const regional of [false,true]) {
+    const tilesById = new Map();
+    const snapshots = new Set();
+    for (const index of selected) {
+      const city = cities[index];
+      const key = city.name.split(',')[0].toLowerCase().replaceAll(' ','-');
+      const {tiles,snapshot} = await vectorData(city,key,regional);
+      snapshots.add(snapshot);
+      for (const tile of tiles) tilesById.set(`${tile.x},${tile.y}`,tile);
+    }
+    const tiles = [...tilesById.values()].sort((a,b) => a.y-b.y || a.x-b.x);
+    if (!tiles.length) throw Error('Missing named streets.');
+    await writeTilePack(directory,`street-names-${regional ? 12 : 15}`,tiles,[...snapshots].join(', '));
+  }
+}
 else if (mode === 'airports') {
   const tiles = {};
   const snapshots = new Set();

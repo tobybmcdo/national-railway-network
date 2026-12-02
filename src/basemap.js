@@ -179,7 +179,7 @@ export function drawNationalMap(ctx,camera,width,height,layers,repaint) {
   return boundaries;
 }
 
-export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
+export function drawNationalBorders(ctx,camera,width,height,layers,boundaries,segments) {
   const {zoom} = camera;
   const {x,y} = mercator(camera.center);
   const showCounties = mapLayerEnabled(layers,'counties');
@@ -191,7 +191,7 @@ export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
     ctx.strokeStyle = color;
     ctx.lineWidth = weight;
     ctx.setLineDash(dash);
-    strokeBoundaryGroups(ctx,groups,x,-y,width,height,zoom);
+    strokeBoundaryGroups(ctx,groups,x,-y,width,height,zoom,segments);
   };
   ctx.save();
   ctx.lineJoin = 'round';
@@ -212,6 +212,7 @@ export function drawNationalBorders(ctx,camera,width,height,layers,boundaries) {
   ctx.lineWidth = 1.4/zoom;
   ctx.stroke(boundaries.land);
   ctx.restore();
+  if (segments && boundaries.coast) strokeBoundaryGroups(null,boundaries.coast,x,-y,width,height,zoom,segments);
   strokeGroups(boundaries.countries,closeZoom ? '#8b9aa8' : '#48687a',closeZoom ? 1.05 : 1.4);
   ctx.restore();
 }
@@ -276,22 +277,19 @@ function loadIndex(entry,repaint) {
   }).catch(error => console.error('Could not load offline map index ' + entry.bundle,error));
 }
 
-export function drawBasemap(ctx, camera, width, height, layers, repaint, moving = false) {
+export function drawBasemap(ctx, camera, width, height, layers, repaint, borderSegments) {
   const { zoom } = camera;
-  const showBuildings = !moving && layers.buildings !== false && zoom >= buildingFootprintZoom;
-  const showLandUse = !moving && layers.landUse !== false;
+  const showBuildings = layers.buildings !== false && zoom >= buildingFootprintZoom;
+  const showLandUse = layers.landUse !== false;
   if (zoom < geographyLayers.majorPlaces.minZoom) {
-    if (moving) wantedTiles.clear();
-    else clearMapTiles();
+    clearMapTiles();
     return [];
   }
   const origin = mercator(camera.center);
-  if (!moving) {
-    if (zoom >= .001) drawTerrain(ctx,corridorTiles,corridorTileSize,origin,zoom,width,height,repaint,layers.terrain !== false);
-    else corridorTiles.forEach(releaseTerrain);
-    if (zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false);
-    else cityTerrain.forEach(releaseTerrain);
-  }
+  if (zoom >= .001) drawTerrain(ctx,corridorTiles,corridorTileSize,origin,zoom,width,height,repaint,layers.terrain !== false);
+  else corridorTiles.forEach(releaseTerrain);
+  if (zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false);
+  else cityTerrain.forEach(releaseTerrain);
   if (zoom >= .008 && showLandUse) drawAirports(ctx,origin,zoom,width,height);
   const nextTiles = new Map();
   if (zoom >= .008) for (const region of regions) {
@@ -301,7 +299,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, moving 
     if (x+reach < 0 || x-reach > width || y+reach < 0 || y-reach > height) continue;
     if (!showBuildings && !showLandUse && [layers.roads,layers.green,layers.water].every(layer => layer === false)) continue;
     const detailReach = 10000*zoom+tilePadding;
-    const useDetail = !moving && zoom >= .032 && Math.abs(x-width/2) <= width/2+detailReach && Math.abs(y-height/2) <= height/2+detailReach;
+    const useDetail = zoom >= .032 && Math.abs(x-width/2) <= width/2+detailReach && Math.abs(y-height/2) <= height/2+detailReach;
     const detail = useDetail ? visibleTiles(bundleIndex(region,'detail',repaint),detailTileWidth) : null;
     const regional = detail?.coversViewport ? [] : visibleTiles(bundleIndex(region,'regional',repaint),regionalTileWidth).ready;
     ctx.save();
@@ -316,18 +314,16 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, moving 
     if (detail) drawTiles(detail.ready,showBuildings);
   }
   const labels = [];
-  if (!moving) {
-    for (const [layer,{bundle,tileZoom,minZoom,maxZoom = Infinity,control = layer}] of Object.entries(geographyLayers)) {
-      if (zoom < minZoom || zoom >= maxZoom || !mapLayerEnabled(layers,control)) continue;
-      const {ready} = visibleTiles({bundle,...geographyIndexes[layer]},circumference/2**tileZoom);
-      for (const entry of ready) {
-        for (const label of entry.tile.labels) labels.push(label);
-        if (layer === 'zips') drawZipBoundary(entry);
-      }
+  for (const [layer,{bundle,tileZoom,minZoom,maxZoom = Infinity,control = layer}] of Object.entries(geographyLayers)) {
+    if (zoom < minZoom || zoom >= maxZoom || !mapLayerEnabled(layers,control)) continue;
+    const {ready} = visibleTiles({bundle,...geographyIndexes[layer]},circumference/2**tileZoom);
+    for (const entry of ready) {
+      for (const label of entry.tile.labels) labels.push(label);
+      if (layer === 'zips') drawZipBoundary(entry);
     }
-    for (const key of decodedTiles.keys()) {
-      if (!nextTiles.has(key)) decodedTiles.delete(key);
-    }
+  }
+  for (const key of decodedTiles.keys()) {
+    if (!nextTiles.has(key)) decodedTiles.delete(key);
   }
   wantedTiles = nextTiles;
   readVisibleTiles(repaint);
@@ -336,7 +332,14 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, moving 
   function drawZipBoundary({tile,left,top,size}) {
     if (!tile.drawPaths.boundaries) {
       tile.drawPaths = makePaths(tile.paths);
-      delete tile.paths.boundaries;
+    }
+    if (borderSegments) {
+      const scale = size/tileExtent;
+      for (const points of tile.paths.boundaries ?? []) {
+        for (let i = 2; i < points.length; i += 2) {
+          borderSegments.push([left+points[i-2]*scale,top+points[i-1]*scale,left+points[i]*scale,top+points[i+1]*scale]);
+        }
+      }
     }
     ctx.save();
     ctx.beginPath();
@@ -387,8 +390,8 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, moving 
   }
 
   function drawTiles(tiles,showFootprints) {
-    const showStreams = !moving && layers.water !== false && zoom >= streamZoom;
-    const showRoadDetail = !moving && zoom >= .032;
+    const showStreams = layers.water !== false && zoom >= streamZoom;
+    const showRoadDetail = zoom >= .032;
     const showRoads = layers.roads !== false;
     const enabled = {
       green:layers.green !== false,water:layers.water !== false,streams:showStreams,

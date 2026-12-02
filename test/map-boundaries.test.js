@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mercator } from '../src/geometry.js';
-import { boundaryLabelAnchors, strokeBoundaryGroups } from '../src/map-boundaries.js';
+import { borderIntersectsLabel, boundaryLabelAnchors, strokeBoundaryGroups } from '../src/map-boundaries.js';
 import countries from '../src/basemap/international-boundaries.js';
 import detail from '../src/basemap/us-boundaries-detail.js';
 
@@ -17,8 +17,12 @@ test('close-zoom strokes retain border segments that cross the viewport', () => 
   };
   try {
     const groups = [[-10000,0,10000,0,[[-10000,0,10000,0,10000,0]]]];
-    strokeBoundaryGroups({stroke() {}},groups,0,0,100,80,2);
+    const segments = [];
+    strokeBoundaryGroups({stroke() {}},groups,0,0,100,80,2,segments);
     assert.deepEqual(commands,[['move',-16,40],['line',50,40],['line',116,40]]);
+    assert.equal(borderIntersectsLabel(segments,50,47,15,6),false);
+    assert.equal(borderIntersectsLabel(segments,50,47,15,6,Math.PI/4),true);
+    assert.equal(borderIntersectsLabel([...segments,[50,44,50,56]],50,47,15,6),true);
   } finally {
     if (original === undefined) delete globalThis.Path2D;
     else globalThis.Path2D = original;

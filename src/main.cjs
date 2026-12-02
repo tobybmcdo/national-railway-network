@@ -18,6 +18,7 @@ async function start() {
   function openWindow() {
     window = new BrowserWindow({
       title: 'National Railway Network',
+      icon: join(__dirname, '..', 'app-icon.png'),
       width: 1440,
       height: 900,
       minWidth: 800,

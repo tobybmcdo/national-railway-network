@@ -7,6 +7,7 @@ const bundles = new Set(cities.flatMap(city => {
   return [key,`${key}-regional`];
 }));
 for (const {bundle} of Object.values(geographyLayers)) bundles.add(bundle);
+for (const zoom of [12,15]) bundles.add(`street-names-${zoom}`);
 const indexes = new Map();
 
 export async function readMapTile(bundle,id) {

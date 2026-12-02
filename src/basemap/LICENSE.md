@@ -24,6 +24,9 @@ colleges, schools and kindergartens, hospitals, and commercial and retail areas.
 contains mapped aerodrome polygons from the same source for the eight
 regional map areas.
 
+The station naming bundles contain named street geometry from the same
+OpenStreetMap extracts for the eight detailed and regional map areas.
+
 Each `.tiles` bundle concatenates individually gzip-compressed JSON tiles.
 The matching `-index.js` file records each tile's byte offset and length,
 as well as the source snapshot.

@@ -1,6 +1,7 @@
 # Project instructions
 
 - Build the game as a standalone desktop application that runs locally without requiring a web browser.
+- Update the user-testing package only after a commit has been pushed to GitHub, and build it from that commit. Keep the existing package unchanged for local commits and uncommitted changes.
 - An explicit user request for a UI change authorizes that change. Ask for permission before making UI design changes outside the requested scope.
 - Use two consistent corner radius values across the UI: one shared by all buttons and one shared by all tool windows.
 - Unless otherwise specified, buttons should have no outline in their default state and show subtle visual emphasis on hover.

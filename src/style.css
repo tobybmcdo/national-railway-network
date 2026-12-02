@@ -47,7 +47,7 @@ small,.secondary{color:var(--muted)}
 .track-key small{display:inline-flex;align-items:center;gap:.22rem;white-space:nowrap;color:inherit}
 .track-key-swatch{display:inline-block;flex:none;width:1rem;height:2px;background:currentColor}
 .track-key-swatch[data-elevation]{color:#c4ced5}
-.track-key-swatch[data-elevation="elevated"]{box-shadow:0 -2px #9aaab5,0 2px #9aaab5}
+.track-key-swatch[data-elevation="elevated"]{box-shadow:0 -2px var(--elevated-track-edge),0 2px var(--elevated-track-edge)}
 .track-key-swatch[data-elevation="tunnel"]{background:repeating-linear-gradient(90deg,currentColor 0 4px,transparent 4px 7px)}
 .track-key-swatch[data-joint]{width:.35rem;height:.35rem;border-radius:50%}
 .track-key-box:not([hidden]){position:absolute;right:.8rem;bottom:.8rem;display:grid;padding:.4rem .55rem;border-radius:var(--window-radius);background:#031926ed;box-shadow:0 4px 14px #03192680}
@@ -171,8 +171,8 @@ button.info-button{display:grid;place-items:center;justify-self:start;width:1.5r
 .route-service-table :is(select,input){font-size:.8rem;text-align:center}
 .route-service-table .integer-field{justify-content:center}
 .route-service-table .integer-field > label > span{display:none}
-.route-service-stops summary{cursor:pointer}
-.route-service-stops > .stack{margin-top:.45rem}
+.route-service-stops summary,.station-drafts summary{cursor:pointer}
+.route-service-stops > .stack,.station-drafts > .stack{margin-top:.45rem}
 .field-optional{color:color-mix(in srgb,var(--muted) 75%,var(--panel))}
 .route-symbol-settings{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) 1.5rem 6rem 1.5rem;gap:.65rem .2rem}
 .route-symbol-settings > .route-symbol-field:first-child{grid-column:1/3}
