@@ -40,6 +40,13 @@ airport boundaries, run `node scripts/download-basemap.mjs airports`. To refresh
 the terrain PNGs, run `node scripts/download-basemap.mjs terrain` with curl
 available. These tools are only needed to refresh the assets.
 
+Run `node scripts/download-basemap.mjs bundled-cities` to refresh the added
+bundled cities, or `node scripts/download-basemap.mjs college-addon` to build
+the optional package in `dist/college-map-addon`. Each command also accepts
+specific location keys from `src/city-map-locations.js`. These extracts store
+the index and source snapshot as JSON, with named streets and airport polygons
+in the vector tiles.
+
 ## Natural Earth
 
 The national map uses public-domain Natural Earth lakes and rivers

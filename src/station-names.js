@@ -1,5 +1,6 @@
 import {distance, mercator, offsetPoint} from './geometry.js';
 import {geographyLayers} from './geography-layers.js';
+import {collegeCityMaps, largeCityMaps} from './city-map-locations.js';
 import places from './basemap/geo-places-index.js';
 import localStreets from './basemap/street-names-15-index.js';
 import regionalStreets from './basemap/street-names-12-index.js';
@@ -38,8 +39,7 @@ async function nearbyData(point,radius,zoom,index,bundle,readTile) {
   return tiles.flatMap(tile => tile.status === 'fulfilled' ? [tile.value] : []);
 }
 
-async function nearbyStreet(point,zoom,index,readTile) {
-  const tiles = await nearbyData(point,streetRadius,zoom,index,`street-names-${zoom}`,readTile);
+function nearbyStreet(point,tiles) {
   const projected = mercator(point);
   const metersPerProjectedMeter = Math.cos(point.lat*Math.PI/180);
   let closest;
@@ -66,10 +66,27 @@ async function nearbyStreet(point,zoom,index,readTile) {
   return closest;
 }
 
-export async function stationAreaName(point,readTile) {
-  const street = await nearbyStreet(point,15,localStreets.index,readTile)
-    ?? await nearbyStreet(point,12,regionalStreets.index,readTile);
-  if (street) return street;
+export async function stationAreaName(point,readTile,cityMaps) {
+  let nearbyLocations;
+  for (const [zoom,index,reach,suffix] of [
+    [15,localStreets.index,12000,''],[12,regionalStreets.index,150000,'-regional'],
+  ]) {
+    const street = nearbyStreet(point,await nearbyData(point,streetRadius,zoom,index,`street-names-${zoom}`,readTile));
+    if (street) return street;
+    if (!cityMaps) continue;
+    nearbyLocations ??= await cityMaps.listCityMaps().then(keys => {
+      const installed = new Set(keys);
+      return [...largeCityMaps,...collegeCityMaps].filter(city => installed.has(city.key))
+        .map(city => ({key:city.key,distance:distance(point,city)}));
+    });
+    const extra = await Promise.allSettled(nearbyLocations.filter(city => city.distance < reach).map(async ({key}) => {
+      const bundle = `${key}${suffix}`;
+      const {index} = await cityMaps.readCityIndex(bundle);
+      return nearbyData(point,streetRadius,zoom,index,bundle,readTile);
+    }));
+    const extraStreet = nearbyStreet(point,extra.flatMap(result => result.status === 'fulfilled' ? result.value : []));
+    if (extraStreet) return extraStreet;
+  }
   const tiles = await nearbyData(point,placeRadius,tileZoom,places.index,bundle,readTile);
   let closest;
   let bestScore = Infinity;

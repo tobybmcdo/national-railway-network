@@ -1,10 +1,11 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { access, mkdir, open, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { cities } from '../src/railway.js';
+import { collegeCityMaps, largeCityMaps } from '../src/city-map-locations.js';
 import { mercator } from '../src/geometry.js';
 import { corridorTiles, corridorTileSize } from '../src/terrain-corridors.js';
 import { writeTilePack } from './write-tile-pack.mjs';
@@ -27,8 +28,10 @@ function roadLayer(kind,detail) {
   return null;
 }
 const [mode,...indexes] = process.argv.slice(2);
-if (!['vectors','regional','street-names','airports','terrain','corridors','national','public-land'].includes(mode)) {
-  throw Error('Specify vectors, regional, street-names, airports, terrain, corridors, national, or public-land.');
+const coverage = mode === 'bundled-cities' ? largeCityMaps.filter(city => !city.existing)
+  : mode === 'college-addon' ? collegeCityMaps : null;
+if (!coverage && !['vectors','regional','street-names','airports','terrain','corridors','national','public-land'].includes(mode)) {
+  throw Error('Specify a map extraction mode, bundled-cities, or college-addon.');
 }
 const selected = indexes.length ? indexes.map(Number) : cities.map((_city,index) => index);
 await mkdir(directory,{recursive:true});
@@ -40,7 +43,7 @@ function tilePosition(lon,lat,zoom) {
   return [Math.floor((x/circumference+.5)*tileCount),Math.floor((.5-y/circumference)*tileCount)];
 }
 
-async function vectorData(city,key,regionalStreets = false) {
+async function vectorData(city,key,regionalStreets = false,output = directory) {
   const airportsOnly = mode === 'airports';
   const streetsOnly = mode === 'street-names';
   const regional = mode === 'regional' || airportsOnly || regionalStreets;
@@ -80,7 +83,8 @@ async function vectorData(city,key,regionalStreets = false) {
     const [right,bottom] = tilePosition(east,south,zoom);
     const tiles = [];
     const counts = streetsOnly ? {namedStreets:0} : airportsOnly ? {airports:0}
-      : {roads:0,mainRoads:0,roadLinks:0,accessRoads:0,buildings:0,green:0,water:0,streams:0,commercial:0,schools:0,hospitals:0};
+      : {roads:0,mainRoads:0,roadLinks:0,accessRoads:0,buildings:0,green:0,water:0,streams:0,commercial:0,schools:0,hospitals:0,
+        ...(coverage ? {airports:0,namedStreets:0} : {})};
     for (let y = top; y <= bottom; y++) {
       for (let x = left; x <= right; x++) {
         const result = await archive.getZxy(zoom,x,y);
@@ -105,12 +109,23 @@ async function vectorData(city,key,regionalStreets = false) {
               }
               continue;
             }
+            if (coverage && name === 'roads' && feature.type === 2 && kind !== 'highway' &&
+                feature.properties.name && ['roads','mainRoads'].includes(roadLayer(kind,detail))) {
+              for (const line of feature.loadGeometry()) {
+                if (line.length < 2) continue;
+                paths.namedStreets.push([feature.properties.name,...line.flatMap(point => [
+                  Math.round(point.x*4096/feature.extent),Math.round(point.y*4096/feature.extent),
+                ])]);
+              }
+              counts.namedStreets++;
+            }
             const target = airportsOnly ? (feature.type === 3 && kind === 'aerodrome' ? 'airports' : null)
               : name === 'buildings' && feature.type === 3 ? 'buildings'
               : name === 'roads' && feature.type === 2 ? roadLayer(kind,detail)
               : name === 'water' && feature.type === 3 ? 'water'
               : (name === 'water' || name === 'physical_line') && feature.type === 2 && ['river','stream','canal','drain','ditch','riverbank','waterway'].includes(kind) ? 'streams'
               : name === 'landuse' && feature.type === 3 && Object.hasOwn(civicKinds,kind) ? civicKinds[kind]
+              : coverage && name === 'landuse' && feature.type === 3 && kind === 'aerodrome' ? 'airports'
               : name === 'landuse' && feature.type === 3 && commercialKinds.has(kind) ? 'commercial'
               : (name === 'landuse' || name === 'natural') && feature.type === 3 && greenKinds.has(kind) ? 'green' : null;
             if (!target) continue;
@@ -135,7 +150,7 @@ async function vectorData(city,key,regionalStreets = false) {
     if (!counts.mainRoads || (!regional && (!counts.roads || !counts.buildings))) {
       throw Error(`Missing map detail for ${city.name}.`);
     }
-    await writeTilePack(directory,key,tiles,snapshot);
+    await writeTilePack(output,key,tiles,snapshot,undefined,Boolean(coverage));
     console.log(city.name,counts);
   } finally {
     await file.close();
@@ -143,7 +158,7 @@ async function vectorData(city,key,regionalStreets = false) {
 }
 
 const download = promisify(execFile);
-async function terrainData({x,y},key,radius,pixels) {
+async function terrainData({x,y},key,radius,pixels,output = directory) {
   const scale = 6378137/6371000; // EPSG:3857 uses the WGS84 semi-major axis.
   const bounds = [x-radius,y-radius,x+radius,y+radius].map(value => value*scale);
   const params = new URLSearchParams({
@@ -157,7 +172,7 @@ async function terrainData({x,y},key,radius,pixels) {
   if (image.toString('hex',0,8) !== '89504e470d0a1a0a' || image.readUInt32BE(16) !== pixels || image.readUInt32BE(20) !== pixels) {
     throw Error(`Invalid USGS hillshade for ${key}.`);
   }
-  await writeFile(new URL(`${key}-terrain.png`,directory),image);
+  await writeFile(new URL(`${key}-terrain.png`,output),image);
   console.log(key,image.length);
 }
 
@@ -226,7 +241,26 @@ async function publicLandData() {
     `// U.S. Forest Service and National Park Service. See LICENSE.md.\nexport default ${JSON.stringify(data)};\n`);
 }
 
-if (mode === 'national') await nationalData();
+if (coverage) {
+  const output = mode === 'college-addon' ? new URL('../dist/college-map-addon/',import.meta.url) : directory;
+  await mkdir(output,{recursive:true});
+  if (mode === 'college-addon') {
+    for (const file of ['LICENSE.md','ODbL-1.0.txt']) {
+      await copyFile(new URL(file,directory),new URL(file,output));
+    }
+  }
+  const locations = indexes.length ? indexes.map(key => {
+    const city = coverage.find(city => city.key === key);
+    if (!city) throw Error(`Unknown map location: ${key}`);
+    return city;
+  }) : coverage;
+  for (const city of locations) {
+    await vectorData(city,city.key,false,output);
+    await vectorData(city,city.key,true,output);
+    await terrainData(mercator(city),city.key,18000,400,output);
+  }
+}
+else if (mode === 'national') await nationalData();
 else if (mode === 'public-land') await publicLandData();
 else if (mode === 'street-names') {
   for (const regional of [false,true]) {

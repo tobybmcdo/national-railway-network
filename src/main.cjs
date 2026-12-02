@@ -5,11 +5,15 @@ let window;
 
 async function start() {
   const { createSaveStore } = await import('./saves.js');
-  const { readMapTile } = await import('./map-tile-store.js');
+  const { createMapTileStore } = await import('./map-tile-store.js');
+  const maps = createMapTileStore(join(app.getPath('userData'), 'college-map-addon'));
   const store = createSaveStore(join(app.getPath('userData'), 'saves'));
   ipcMain.handle('save:load', (_event, slot, kind) => store.load(slot, kind));
   ipcMain.handle('save:write', (_event, slot, world, kind) => store.save(slot, world, kind));
-  ipcMain.handle('map:tile', (_event,bundle,id) => readMapTile(bundle,id));
+  ipcMain.handle('map:tile', (_event,bundle,id) => maps.readMapTile(bundle,id));
+  ipcMain.handle('map:city-list', () => maps.listCityMaps());
+  ipcMain.handle('map:city-index', (_event,bundle) => maps.readCityIndex(bundle));
+  ipcMain.handle('map:city-terrain', (_event,key) => maps.readCityTerrain(key));
   if (!app.isPackaged) {
     const { enableDevReload } = require('./dev-reload.cjs');
     enableDevReload(ipcMain, () => window, join(__dirname, '..', '.railway-reload'));

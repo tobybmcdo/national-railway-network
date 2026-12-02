@@ -1,5 +1,6 @@
 import { mercator } from './geometry.js';
 import { cities } from './railway.js';
+import { collegeCityMaps, largeCityMaps } from './city-map-locations.js';
 import nationalData from './basemap/national-data.js';
 import publicLandData from './basemap/public-land-data.js';
 import airportData from './basemap/airport-data.js';
@@ -33,6 +34,7 @@ const regions = cities.map(city => ({
   key:city.name.split(',')[0].toLowerCase().replaceAll(' ','-'),
   center:mercator(city),
 }));
+let cityMapsRequested = false;
 const geographyIndexes = {majorPlaces:majorPlacesIndex,places:placesIndex,counties:countiesIndex,zips:zipsIndex};
 let wantedTiles = new Map();
 const decodedTiles = new Map();
@@ -44,6 +46,21 @@ const cityTerrain = regions
   .map(({key,center}) => ({key,...center}))
   .filter(city => !corridorTiles.some(tile =>
     Math.abs(tile.x-city.x) <= corridorTileSize/2 && Math.abs(tile.y-city.y) <= corridorTileSize/2));
+
+function loadCityMaps(repaint) {
+  if (cityMapsRequested || !window.railwayMap?.listCityMaps) return;
+  cityMapsRequested = true;
+  window.railwayMap.listCityMaps().then(keys => {
+    const available = new Set(keys);
+    for (const city of [...largeCityMaps,...collegeCityMaps]) {
+      if (!available.has(city.key)) continue;
+      const center = mercator(city);
+      regions.push({key:city.key,center,external:true});
+      cityTerrain.push({key:city.key,...center,external:true});
+    }
+    refreshMap(repaint);
+  }).catch(error => console.error('Could not list installed city maps',error));
+}
 
 function releaseTerrain(tile) {
   if (!tile.image) return;
@@ -67,7 +84,14 @@ function drawTerrain(ctx,tiles,tileSize,origin,zoom,width,height,repaint,enabled
     if (!tile.image) {
       tile.image = new Image();
       tile.image.onload = () => refreshMap(repaint);
-      tile.image.src = new URL(`./basemap/${tile.key}-terrain.png`,import.meta.url).href;
+      if (tile.external) {
+        const image = tile.image;
+        window.railwayMap.readCityTerrain(tile.key).then(source => {
+          if (tile.image === image) image.src = source;
+        }).catch(error => console.error('Could not load terrain for ' + tile.key,error));
+      } else {
+        tile.image.src = new URL(`./basemap/${tile.key}-terrain.png`,import.meta.url).href;
+      }
     }
     if (tile.image.naturalWidth) ctx.drawImage(tile.image,left,top,size,size);
   }
@@ -265,19 +289,22 @@ function bundleIndex(region,kind,repaint) {
   if (!region[kind]) {
     const bundle = kind === 'detail' ? region.key : `${region.key}-regional`;
     region[kind] = {bundle};
-    loadIndex(region[kind],repaint);
+    loadIndex(region[kind],repaint,region.external);
   }
   return region[kind];
 }
 
-function loadIndex(entry,repaint) {
-  import(`./basemap/${entry.bundle}-index.js`).then(({default:data}) => {
+function loadIndex(entry,repaint,external = false) {
+  const index = external ? window.railwayMap.readCityIndex(entry.bundle)
+    : import(`./basemap/${entry.bundle}-index.js`).then(module => module.default);
+  index.then(data => {
     Object.assign(entry,data);
     refreshMap(repaint);
   }).catch(error => console.error('Could not load offline map index ' + entry.bundle,error));
 }
 
 export function drawBasemap(ctx, camera, width, height, layers, repaint, borderSegments) {
+  loadCityMaps(repaint);
   const { zoom } = camera;
   const showBuildings = layers.buildings !== false && zoom >= buildingFootprintZoom;
   const showLandUse = layers.landUse !== false;
@@ -292,6 +319,9 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, borderS
   else cityTerrain.forEach(releaseTerrain);
   if (zoom >= .008 && showLandUse) drawAirports(ctx,origin,zoom,width,height);
   const nextTiles = new Map();
+  const requestedCityTiles = new Set();
+  const regionalTiles = [];
+  const detailTiles = [];
   if (zoom >= .008) for (const region of regions) {
     const x = width/2 + (region.center.x-origin.x)*zoom;
     const y = height/2 + (origin.y-region.center.y)*zoom;
@@ -300,19 +330,21 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, borderS
     if (!showBuildings && !showLandUse && [layers.roads,layers.green,layers.water].every(layer => layer === false)) continue;
     const detailReach = 10000*zoom+tilePadding;
     const useDetail = zoom >= .032 && Math.abs(x-width/2) <= width/2+detailReach && Math.abs(y-height/2) <= height/2+detailReach;
-    const detail = useDetail ? visibleTiles(bundleIndex(region,'detail',repaint),detailTileWidth) : null;
-    const regional = detail?.coversViewport ? [] : visibleTiles(bundleIndex(region,'regional',repaint),regionalTileWidth).ready;
-    ctx.save();
-    if (detail?.ready.length && regional.length) {
-      ctx.beginPath();
-      ctx.rect(0,0,width,height);
-      for (const {left,top,size} of detail.ready) ctx.rect(left,top,size,size);
-      ctx.clip('evenodd');
-    }
-    drawTiles(regional,false);
-    ctx.restore();
-    if (detail) drawTiles(detail.ready,showBuildings);
+    const detail = useDetail ? visibleTiles(bundleIndex(region,'detail',repaint),detailTileWidth,true) : null;
+    const regional = detail?.coversViewport ? [] : visibleTiles(bundleIndex(region,'regional',repaint),regionalTileWidth,true).ready;
+    regionalTiles.push(...regional);
+    if (detail) detailTiles.push(...detail.ready);
   }
+  ctx.save();
+  if (detailTiles.length && regionalTiles.length) {
+    ctx.beginPath();
+    ctx.rect(0,0,width,height);
+    for (const {left,top,size} of detailTiles) ctx.rect(left,top,size,size);
+    ctx.clip('evenodd');
+  }
+  drawTiles(regionalTiles,false);
+  ctx.restore();
+  drawTiles(detailTiles,showBuildings);
   const labels = [];
   for (const [layer,{bundle,tileZoom,minZoom,maxZoom = Infinity,control = layer}] of Object.entries(geographyLayers)) {
     if (zoom < minZoom || zoom >= maxZoom || !mapLayerEnabled(layers,control)) continue;
@@ -353,7 +385,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, borderS
     ctx.restore();
   }
 
-  function visibleTiles({bundle,bounds,index},tileWidth) {
+  function visibleTiles({bundle,bounds,index},tileWidth,cityTile = false) {
     if (!bounds) return {ready:[],coversViewport:false};
     const [minX,minY,maxX,maxY] = bounds;
     const size = tileWidth*zoom;
@@ -372,6 +404,11 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint, borderS
         if (!index[id]) {
           coversViewport = false;
           continue;
+        }
+        if (cityTile) {
+          const location = `${tileWidth}/${id}`;
+          if (requestedCityTiles.has(location)) continue;
+          requestedCityTiles.add(location);
         }
         const key = `${bundle}/${id}`;
         const left = mapLeft+x*size;

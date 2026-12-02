@@ -6,6 +6,9 @@ contextBridge.exposeInMainWorld('railwaySaves', {
 });
 contextBridge.exposeInMainWorld('railwayMap', {
   readTile: (bundle,id) => ipcRenderer.invoke('map:tile',bundle,id),
+  listCityMaps: () => ipcRenderer.invoke('map:city-list'),
+  readCityIndex: bundle => ipcRenderer.invoke('map:city-index',bundle),
+  readCityTerrain: key => ipcRenderer.invoke('map:city-terrain',key),
 });
 if (process.argv.includes('--railway-dev-reload')) {
   contextBridge.exposeInMainWorld('railwayDevReload', {

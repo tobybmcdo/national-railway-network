@@ -11,19 +11,23 @@ let directory;
 app.whenReady().then(async () => {
   directory = await mkdtemp(join(process.cwd(), '.railway-smoke-'));
   const { createSaveStore } = await import('../src/saves.js');
-  const { readMapTile } = await import('../src/map-tile-store.js');
+  const { createMapTileStore } = await import('../src/map-tile-store.js');
+  const maps = createMapTileStore(process.env.RAILWAY_SMOKE_COLLEGE_MAPS);
   const store = createSaveStore(directory);
   ipcMain.handle('save:load', (_event, ...args) => store.load(...args));
   ipcMain.handle('save:write', (_event, ...args) => store.save(...args));
   const tileRequests = [];
   let activeReads = 0;
   let maxActiveReads = 0;
+  ipcMain.handle('map:city-list', () => maps.listCityMaps());
+  ipcMain.handle('map:city-index', (_event,bundle) => maps.readCityIndex(bundle));
+  ipcMain.handle('map:city-terrain', (_event,key) => maps.readCityTerrain(key));
   ipcMain.handle('map:tile',async (_event,bundle,id) => {
     tileRequests.push({bundle,id});
     activeReads++;
     maxActiveReads = Math.max(maxActiveReads,activeReads);
     try {
-      return await readMapTile(bundle,id);
+      return await maps.readMapTile(bundle,id);
     } finally {
       activeReads--;
     }
@@ -51,6 +55,40 @@ app.whenReady().then(async () => {
       throw new Error(`Renderer evaluation failed: ${code.slice(0,240)}\n${errors.join('\n')}`,{cause:error});
     }
   };
+  if (process.argv.includes('--city-maps')) {
+    const installed = await maps.listCityMaps();
+    assert.equal(installed.length,process.env.RAILWAY_SMOKE_COLLEGE_MAPS ? 105 : 31);
+    const locations = [{key:'houston-tx',lat:29.7604,lon:-95.3698}];
+    if (process.env.RAILWAY_SMOKE_COLLEGE_MAPS) locations.push({key:'ithaca-ny',lat:42.4440,lon:-76.5019});
+    for (const location of locations) {
+      const result = await run(`(async () => {
+        const {drawBasemap} = await import('./basemap.js');
+        const {key,lat,lon} = ${JSON.stringify(location)};
+        const terrain = new Image();
+        terrain.src = await window.railwayMap.readCityTerrain(key);
+        await terrain.decode();
+        const ctx = new OffscreenCanvas(240,180).getContext('2d');
+        const camera = {center:{lat,lon},zoom:.5};
+        for (let attempt = 0; attempt < 100; attempt++) {
+          ctx.clearRect(0,0,240,180);
+          drawBasemap(ctx,camera,240,180,{terrain:false,roads:true,buildings:true},() => {});
+          const pixels = ctx.getImageData(0,0,240,180).data;
+          for (let offset = 0; offset < pixels.length; offset += 4) {
+            if (pixels[offset] === 113 && pixels[offset+1] === 131 && pixels[offset+2] === 148) {
+              return {buildings:true,terrainWidth:terrain.naturalWidth};
+            }
+          }
+          await new Promise(resolve => setTimeout(resolve,30));
+        }
+        return {buildings:false,terrainWidth:terrain.naturalWidth};
+      })()`);
+      assert.deepEqual(result,{buildings:true,terrainWidth:400},location.key);
+      assert.ok(tileRequests.some(({bundle}) => bundle === location.key),location.key);
+    }
+    assert.deepEqual(errors,[]);
+    console.log('Offline city map smoke test passed');
+    return;
+  }
   const backgroundPaints = await run(`(async () => {
     const {drawMap} = await import('./map.js');
     const canvas = document.createElement('canvas');
@@ -1886,7 +1924,6 @@ app.whenReady().then(async () => {
     assert.ok(requests.some(({bundle}) => bundle === expected),'Requested detailed tiles for ' + expected);
     const origin = mercator(center);
     for (const {bundle,id} of requests) {
-      assert.ok(bundle === expected || bundle === expected + '-regional');
       const [column,row] = id.split(',').map(Number);
       const size = circumference / (bundle.endsWith('-regional') ? 4096 : 32768);
       const left = 60+(column*size-circumference/2-origin.x)*.5;

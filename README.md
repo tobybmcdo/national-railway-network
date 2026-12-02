@@ -1,14 +1,18 @@
 # National Railway Network
 
-A local desktop game for designing and operating a railway network. The offline map covers the contiguous United States, with local detail around all eight starting cities. Construction uses geographic coordinates and meter-based geometry.
+A local desktop game for designing and operating a railway network. The offline map covers the contiguous United States, with detailed coverage for the 39 U.S. cities above 500,000 residents in the July 2025 Census estimates, including all eight starting cities. Construction uses geographic coordinates and meter-based geometry.
 
-Select **U.S.** for the national view with state borders, major rivers, and lakes. Select **City** for main roads, then zoom further for local streets and building footprints. At close zoom, nearby carriageways blend into a single road surface. Ramps and access roads use narrower strokes. The **Map** tool has independent toggles for state borders, water, roads, buildings, terrain relief, and parks and woodland. Local street detail covers roughly 10 km across around each starting city, with terrain relief extending beyond that area. For sources and redistribution terms, see [Offline map data](src/basemap/LICENSE.md).
+Select **U.S.** for the national view with state borders, major rivers, and lakes. Select **City** for main roads, then zoom further for local streets and building footprints. At close zoom, nearby carriageways blend into a single road surface. Ramps and access roads use narrower strokes. The **Map** tool has independent toggles for state borders, water, roads, buildings, terrain relief, and parks and woodland. The detailed city maps cover roughly 10 km across, with terrain relief extending beyond that area. For sources and redistribution terms, see [Offline map data](src/basemap/LICENSE.md).
 
-The **Land-use colors** toggle controls the color fills for schools, colleges, and universities, shopping and commercial areas, hospitals, airports, national forests, and national parks. The Map tool shows the color key. Around each starting city, regional extracts extend roads, water, parks, and mapped land use to roughly 100 km across, with finer building and street detail in the original downtown area. Federal park and forest boundaries cover the contiguous U.S.
+The **Land-use colors** toggle controls the color fills for schools, colleges, and universities, shopping and commercial areas, hospitals, airports, national forests, and national parks. The Map tool shows the color key. Regional extracts extend roads, water, parks, and mapped land use to roughly 100 km across. Federal park and forest boundaries cover the contiguous U.S.
 
 Offline terrain relief connects starting cities within 450 km of each other. The current corridor runs from Washington, D.C. to New York, and the **Terrain relief** toggle controls it.
 
 The game reads offline map tiles for the viewport and a small margin around it. It loads the finer downtown tiles as you zoom in and releases decoded data as you move away.
+
+### College map add-on
+
+The optional `college-map-addon` folder adds detailed maps for 74 locations from the 2027 U.S. News National Universities top 100, including ties. Extract `college-map-addon.zip` into the game's user data directory and restart the game. On Windows the default destination for the extracted folder is `%APPDATA%\national-railway-network\college-map-addon`. Installed maps work offline. To remove them, move the folder out of the user data directory and restart.
 
 Place names progress from major cities to smaller towns and neighborhoods as you zoom in. Country, state, and county borders appear at every map zoom. Zoom in for names on both sides of a border. Under **Map → Boundaries**, State borders, County borders, and ZIP Code areas have independent toggles. ZIP Code areas start off and appear at closer zoom levels.
 
