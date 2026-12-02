@@ -306,9 +306,30 @@ test('platform widths reshape an existing approach and keep station rails evenly
     const connection = trackSectionGeometry(closestEndpoint(end.point,[station],1,2),{point:point(480)},2);
     assert.deepEqual(connection.trackPaths.map(path => path[0]),station.trackPaths.map(path => path.at(-1)));
     assert.ok(Math.abs(distance(...connection.trackPaths.map(path => path.at(-1)))-4.5) < .01);
-    const settled = connection.points.findIndex(center => distance(end.point,center) > 26);
+    const settled = connection.points.findIndex(center => distance(end.point,center) > 80);
     assert.ok(Math.abs(distance(...connection.trackPaths.map(path => path[settled]))-4.5) < .01);
   }
+});
+
+test('station widening gives short and long straight approaches the same gentle curve', async () => {
+  const {closestEndpoint,distance,offsetPoint,trackCurvePercent,trackCurveSpeed,trackSectionGeometry} =
+    await import('../src/geometry.js');
+  const origin = {lat:39,lon:-77};
+  const point = east => offsetPoint(origin,east,0);
+  const layout = {platformWidth:'wide',platformSlots:[1,2]};
+  const station = {kind:'station',lanes:3,...layout,
+    ...trackSectionGeometry({point:point(-180)},{point:origin},3,'station',layout)};
+  const snap = closestEndpoint(origin,[station],1,3);
+  const curves = [120,337,800].map(length => {
+    const section = trackSectionGeometry(snap,{point:point(length)},3);
+    const settled = section.points.findIndex(center => distance(origin,center) >= 80);
+    assert.ok(Math.abs(distance(section.trackPaths[0][settled],section.trackPaths[1][settled])-4.5) < .01);
+    const curve = trackCurvePercent(section);
+    assert.ok(curve > 0 && curve < 50);
+    assert.ok(trackCurveSpeed(curve) > 50);
+    return curve;
+  });
+  assert.ok(Math.max(...curves)-Math.min(...curves) < 1);
 });
 
 test('a six-track station keeps two open ends when connected to four tracks', async () => {

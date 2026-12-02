@@ -33,6 +33,7 @@ export const minimumCurveRadius = 100;
 export const stationPlatformWidths = Object.freeze({normal:4.5,narrow:2.5,wide:7});
 const maximumStationTurn = Math.PI / 2;
 const shortTrackLength = 250;
+const stationTransitionMeters = 80;
 const arcTangentTolerance = 2 * radians;
 const curveLateralAcceleration = .8; // m/s² used for the game's curve speed estimate
 const trackPaths = new WeakMap();
@@ -137,8 +138,8 @@ function stationDistances(points) {
   return distances;
 }
 
-function stationApproachLength(length) {
-  return Math.min(25,length/5);
+function stationApproachLength(length, bothEnds = false) {
+  return Math.min(stationTransitionMeters,bothEnds ? length/2 : length);
 }
 
 export function stationPlatformBlocks(item) {
@@ -669,7 +670,7 @@ export function trackSectionGeometry(start, end, lanes, kind = 'track', platform
   const transition = Math.max(1,Math.ceil((points.length-1)/5));
   const distances = stationStart || stationEnd ? stationDistances(points) : null;
   const length = distances?.at(-1);
-  const approach = length && stationApproachLength(length);
+  const approach = length && stationApproachLength(length,stationStart && stationEnd);
   return {
     points,
     trackPaths: paths.map((path, index) => {
@@ -753,13 +754,13 @@ function stationTracks(centerline,starts,ends,layout) {
   const {tracks} = stationCrossSection(layout);
   const distances = stationDistances(points);
   const length = distances.at(-1);
-  const approach = stationApproachLength(length);
   const trackPaths = pathsAtOffsets(points,tracks).map((path,index) => {
     if ((!starts[index] && !ends[index]) || !length) return path;
     const first = path[0];
     const last = path.at(-1);
     const from = starts[index]?.[0] ?? first;
     const to = ends[index]?.[0] ?? last;
+    const approach = stationApproachLength(length,!!starts[index] && !!ends[index]);
     return path.map((point,i) => {
       if (i === 0) return from;
       if (i === path.length-1) return to;
@@ -888,7 +889,7 @@ export function trackGeometry(start, end, startInside, endInside, fineStart = fa
   }
   const samples = new Set(Array.from({length:segments+1},(_,index) => index/segments));
   if (chord && (fineStart || fineEnd)) {
-    const approach = stationApproachLength(chord);
+    const approach = stationApproachLength(chord,fineStart && fineEnd);
     const steps = Math.ceil(approach/2);
     for (let i = 1; i <= steps; i++) {
       const t = i/steps*approach/chord;
