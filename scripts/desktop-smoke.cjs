@@ -93,14 +93,34 @@ app.whenReady().then(async () => {
         drawMap(canvas,{...camera,center:{...center,lon:center.lon+delta}},world,{dragging});
         counts.push(paints);
       }
-      return {counts,subpixelDrag:offsets.some(x => !Number.isInteger(x))};
+      const subpixelDrag = offsets.some(x => !Number.isInteger(x));
+      const dpiDescriptor = Object.getOwnPropertyDescriptor(window,'devicePixelRatio');
+      Object.defineProperty(window,'devicePixelRatio',{configurable:true,value:2});
+      try {
+        const pixelWidths = [false,true,false].map(zooming => {
+          drawMap(canvas,camera,world,{zooming});
+          return canvas.width;
+        });
+        return {counts,subpixelDrag,pixelWidths};
+      } finally {
+        if (dpiDescriptor) Object.defineProperty(window,'devicePixelRatio',dpiDescriptor);
+        else delete window.devicePixelRatio;
+      }
     } finally {
       OffscreenCanvas.prototype.getContext = getContext;
       canvas.remove();
     }
   })()`);
-  assert.deepEqual(backgroundPaints,{counts:[2,4,6,8,8,10,10,12],subpixelDrag:true},
-    'Small drag movements reuse the padded basemap and labels at fractional offsets');
+  assert.deepEqual(backgroundPaints,{counts:[2,4,6,8,10,12,12,14],subpixelDrag:true,pixelWidths:[800,400,800]},
+    'Movement simplifies the basemap, reuses it at fractional offsets, and restores full resolution when settled');
+  const decodedTile = await run(`(async () => {
+    const {decodeMapTile} = await import('./map-tile-decoder.js');
+    const {default:{index}} = await import('./basemap/washington-index.js');
+    const bytes = await window.railwayMap.readTile('washington',Object.keys(index)[0]);
+    const {labels,paths} = await decodeMapTile(bytes);
+    return Array.isArray(labels) && Object.keys(paths).length > 0;
+  })()`);
+  assert.equal(decodedTile,true,'The desktop renderer decodes bundled map tiles in a worker');
   const pathRebuilds = await run(`(async () => {
     const {drawMap} = await import('./map.js');
     const {offsetPoint,trackSectionGeometry} = await import('./geometry.js');

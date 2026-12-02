@@ -110,8 +110,10 @@ function drawingTools(ctx,project,width,height) {
 }
 
 function drawBackground(ctx,labelContext,camera,projection,width,height,layers,world,options) {
+  const moving = options.dragging || options.zooming;
+  const backgroundLayers = moving ? {...layers,counties:false,landUse:false} : layers;
   const {line} = drawingTools(ctx,projection.project,width,height);
-  const boundaries = drawNationalMap(ctx,camera,width,height,layers,options.repaint);
+  const boundaries = drawNationalMap(ctx,camera,width,height,backgroundLayers,options.repaint);
   if (camera.zoom > .0004) {
     const step = gridSteps.find(degrees => degrees*metersPerDegree*camera.zoom >= 96);
     const nw = projection.unproject({ x:0,y:0 });
@@ -123,12 +125,13 @@ function drawBackground(ctx,labelContext,camera,projection,width,height,layers,w
       line([{lat,lon:nw.lon},{lat,lon:se.lon}],'#a4c6dc23',1);
     }
   }
-  const labels = world ? drawBasemap(ctx,camera,width,height,layers,options.repaint) : [];
-  drawNationalBorders(ctx,camera,width,height,layers,boundaries);
+  const labels = world ? drawBasemap(ctx,camera,width,height,layers,options.repaint,moving) : [];
+  drawNationalBorders(ctx,camera,width,height,backgroundLayers,boundaries);
   if (layers.cities !== false) {
     const {mark} = drawingTools(labelContext,projection.project,width,height);
     for (const city of cities) mark(city,options.picker ? 6 : 3,'#b9cdda',city.name);
   }
+  if (moving) return [];
   const occupied = drawGeographyLabels(labelContext,projection,width,height,camera.zoom,labels,layers.cities !== false);
   if (world) drawBorderLabels(labelContext,camera,width,height,layers,boundaries,occupied);
 }
@@ -268,7 +271,9 @@ export function drawRouteSymbol(ctx,route,x,y,{width = Infinity,height = Infinit
 export function drawMap(canvas, camera, world, options = {}) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  const dpi = window.devicePixelRatio || 1;
+  const moving = Boolean(options.dragging || options.zooming);
+  const deviceDpi = window.devicePixelRatio || 1;
+  const dpi = moving ? Math.min(deviceDpi,1) : deviceDpi;
   const pixelsWide = Math.round(width*dpi);
   const pixelsHigh = Math.round(height*dpi);
   if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
@@ -289,7 +294,7 @@ export function drawMap(canvas, camera, world, options = {}) {
     background = {canvas:new OffscreenCanvas(surfaceWidth,surfaceHeight),labels:new OffscreenCanvas(surfaceWidth,surfaceHeight)};
     backgrounds.set(canvas,background);
   }
-  const config = [width,height,dpi,!!world,!!options.picker,
+  const config = [width,height,dpi,!!world,!!options.picker,moving,
     ...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
   const center = mercator(camera.center);
   const signature = `${config}/${camera.zoom}/${camera.center.lat}/${camera.center.lon}/${basemapRevision}`;
