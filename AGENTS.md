@@ -10,3 +10,4 @@
 - Always make buttons and dropdowns functional. If a control has no specified purpose yet, make it easy to add behavior later and ask the user what it should do.
 - Use the shared `switchToggle` switch for on/off controls for Advanced features.
 - Use TypeScript and JavaScript as the primary languages for this project. Ask questions when clarification is necessary.
+- Once the in-game tutorial is implemented, update it to reflect the current game whenever you prepare a commit to push to GitHub. Include any needed tutorial changes in that commit.
