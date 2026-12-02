@@ -69,8 +69,12 @@ function drawingTools(ctx,project,width,height) {
 }
 
 function drawBackground(ctx,labelContext,camera,projection,width,height,layers,world,options) {
+  const interacting = options.interacting === true;
+  const drawLayers = interacting
+    ? {...layers,buildings:false,counties:false,landUse:false,terrain:false,zips:false}
+    : layers;
   const {line} = drawingTools(ctx,projection.project,width,height);
-  const boundaries = drawNationalMap(ctx,camera,width,height,layers,options.repaint);
+  const boundaries = drawNationalMap(ctx,camera,width,height,drawLayers,options.repaint);
   if (camera.zoom > .0004) {
     const step = gridSteps.find(degrees => degrees*metersPerDegree*camera.zoom >= 96);
     const nw = projection.unproject({ x:0,y:0 });
@@ -82,14 +86,16 @@ function drawBackground(ctx,labelContext,camera,projection,width,height,layers,w
       line([{lat,lon:nw.lon},{lat,lon:se.lon}],'#a4c6dc23',1);
     }
   }
-  const labels = world ? drawBasemap(ctx,camera,width,height,layers,options.repaint) : [];
-  drawNationalBorders(ctx,camera,width,height,layers,boundaries);
-  if (layers.cities !== false) {
+  const labels = world ? drawBasemap(ctx,camera,width,height,drawLayers,options.repaint,interacting) : [];
+  drawNationalBorders(ctx,camera,width,height,drawLayers,boundaries);
+  if (drawLayers.cities !== false) {
     const {mark} = drawingTools(labelContext,projection.project,width,height);
     for (const city of cities) mark(city,options.picker ? 6 : 3,'#b9cdda',city.name);
   }
-  const occupied = drawGeographyLabels(labelContext,projection,width,height,camera.zoom,labels,layers.cities !== false);
-  if (world) drawBorderLabels(labelContext,camera,width,height,layers,boundaries,occupied);
+  if (!interacting) {
+    const occupied = drawGeographyLabels(labelContext,projection,width,height,camera.zoom,labels,drawLayers.cities !== false);
+    if (world) drawBorderLabels(labelContext,camera,width,height,drawLayers,boundaries,occupied);
+  }
 }
 
 function labelOverlap(a,b) {
@@ -177,7 +183,7 @@ function drawGeographyLabels(ctx,projection,width,height,zoom,labels,showCities)
 export function drawMap(canvas, camera, world, options = {}) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  const dpi = window.devicePixelRatio || 1;
+  const dpi = options.interacting ? Math.min(window.devicePixelRatio || 1,1) : window.devicePixelRatio || 1;
   const pixelsWide = Math.round(width*dpi);
   const pixelsHigh = Math.round(height*dpi);
   if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
@@ -194,7 +200,7 @@ export function drawMap(canvas, camera, world, options = {}) {
     backgrounds.set(canvas,background);
   }
   const signature = [width,height,dpi,camera.center.lat,camera.center.lon,camera.zoom,
-    !!world,!!options.picker,basemapRevision,...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
+    !!world,!!options.picker,!!options.interacting,basemapRevision,...basemapLayers.map(layer => mapLayerEnabled(layers,layer))].join('/');
   if (background.signature !== signature) {
     const contexts = [background.canvas,background.labels].map(surface => {
       if (surface.width !== pixelsWide) surface.width = pixelsWide;

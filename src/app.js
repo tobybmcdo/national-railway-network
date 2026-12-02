@@ -37,6 +37,8 @@ let zIndex = 0;
 let noticeTimer;
 let loading = false;
 let repaintFrame = 0;
+let mapInteracting = false;
+let mapInteractionTimer = 0;
 
 function element(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -273,6 +275,7 @@ function repaint() {
   }
   drawMap(canvas,camera,world,{
     repaint,
+    interacting:mapInteracting,
     drafts:activeDraft()?.items,preview,anchor:placement?.start?.laneMap ? undefined : placement?.start?.point,
     laneConnections:[placement?.start,placement?.end,hoveredConnection].filter(snap => snap?.laneMap),
     inactiveDrafts:windows.has('Build')
@@ -303,6 +306,15 @@ function zoomAt(factor,x = canvas.clientWidth/2,y = canvas.clientHeight/2,schedu
 }
 function bindMap() {
   let down;
+  function markInteracting() {
+    mapInteracting = true;
+    clearTimeout(mapInteractionTimer);
+    mapInteractionTimer = setTimeout(() => {
+      mapInteractionTimer = 0;
+      mapInteracting = false;
+      repaint();
+    },140);
+  }
   function mouse(event) {
     const rect = canvas.getBoundingClientRect();
     return {x:event.clientX-rect.left,y:event.clientY-rect.top};
@@ -332,6 +344,7 @@ function bindMap() {
   canvas.addEventListener('wheel',event => {
     event.preventDefault();
     const point = mouse(event);
+    markInteracting();
     zoomAt(Math.exp(-event.deltaY*.0015),point.x,point.y,queueRepaint);
     if (!down) updatePreview(point);
   },{passive:false});
@@ -347,6 +360,7 @@ function bindMap() {
       const dy = point.y-down.y;
       if (down.moving || Math.hypot(dx,dy)>4) {
         down.moving = true;
+        markInteracting();
         if (!placement?.end) clearPreview();
         camera.center = geographic({x:down.center.x-dx/camera.zoom,y:down.center.y+dy/camera.zoom});
         queueRepaint();

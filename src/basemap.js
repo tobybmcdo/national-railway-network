@@ -35,7 +35,8 @@ const regions = cities.map(city => ({
 const geographyIndexes = {majorPlaces:majorPlacesIndex,places:placesIndex,counties:countiesIndex,zips:zipsIndex};
 let wantedTiles = new Map();
 const decodedTiles = new Map();
-const pendingTiles = new Set();
+const pendingTiles = new Map();
+const tileDecoder = new Worker(new URL('./map-tile-worker.js',import.meta.url),{type:'module'});
 let refreshFrame = 0;
 const refreshCallbacks = new Set();
 export let basemapRevision = 0;
@@ -220,22 +221,51 @@ function refreshMap(repaint) {
   });
 }
 
+tileDecoder.addEventListener('message',event => {
+  const {key,paths,labels,error} = event.data;
+  const repaint = pendingTiles.get(key);
+  pendingTiles.delete(key);
+  if (wantedTiles.has(key)) {
+    if (error) {
+      decodedTiles.set(key,null);
+      console.error('Could not decode offline map tile ' + key,error);
+    } else {
+      decodedTiles.set(key,{paths,drawPaths:{},labels});
+    }
+  }
+  if (wantedTiles.size) {
+    readVisibleTiles(repaint);
+    refreshMap(repaint);
+  }
+});
+
+tileDecoder.addEventListener('error',event => {
+  console.error('Offline map tile worker failed',event.message);
+  for (const [key,repaint] of pendingTiles) {
+    if (wantedTiles.has(key)) decodedTiles.set(key,null);
+    refreshMap(repaint);
+  }
+  pendingTiles.clear();
+});
+
 function readVisibleTiles(repaint) {
   const available = [...wantedTiles.values()]
     .filter(tile => !decodedTiles.has(tile.key) && !pendingTiles.has(tile.key))
     .sort((a,b) => Number(b.visible)-Number(a.visible) || a.distance-b.distance);
   for (const tile of available.slice(0,Math.max(0,maxTileReads-pendingTiles.size))) {
-    pendingTiles.add(tile.key);
-    window.railwayMap.readTile(tile.bundle,tile.id).then(async bytes => {
-      if (!wantedTiles.has(tile.key)) return;
-      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-      const {labels=[],...paths} = await new Response(stream).json();
-      if (wantedTiles.has(tile.key)) decodedTiles.set(tile.key,{paths,drawPaths:{},labels});
+    pendingTiles.set(tile.key,repaint);
+    window.railwayMap.readTile(tile.bundle,tile.id).then(bytes => {
+      if (!wantedTiles.has(tile.key)) {
+        pendingTiles.delete(tile.key);
+        if (wantedTiles.size) readVisibleTiles(repaint);
+        return;
+      }
+      const buffer = bytes instanceof ArrayBuffer ? bytes : bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);
+      tileDecoder.postMessage({key:tile.key,bytes:buffer},[buffer]);
     }).catch(error => {
+      pendingTiles.delete(tile.key);
       if (wantedTiles.has(tile.key)) decodedTiles.set(tile.key,null);
       console.error('Could not load offline map tile ' + tile.key,error);
-    }).finally(() => {
-      pendingTiles.delete(tile.key);
       if (wantedTiles.size) {
         readVisibleTiles(repaint);
         refreshMap(repaint);
@@ -269,28 +299,28 @@ function loadIndex(entry,repaint) {
   }).catch(error => console.error('Could not load offline map index ' + entry.bundle,error));
 }
 
-export function drawBasemap(ctx, camera, width, height, layers, repaint) {
+export function drawBasemap(ctx, camera, width, height, layers, repaint, interacting = false) {
   const { zoom } = camera;
   if (zoom < geographyLayers.majorPlaces.minZoom) {
     clearMapTiles();
     return [];
   }
   const origin = mercator(camera.center);
-  if (zoom >= .001) drawTerrain(ctx,corridorTiles,corridorTileSize,origin,zoom,width,height,repaint,layers.terrain !== false);
+  if (!interacting && zoom >= .001) drawTerrain(ctx,corridorTiles,corridorTileSize,origin,zoom,width,height,repaint,layers.terrain !== false);
   else corridorTiles.forEach(releaseTerrain);
-  if (zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false);
+  if (!interacting && zoom >= .008) drawTerrain(ctx,cityTerrain,terrainRadius*2,origin,zoom,width,height,repaint,layers.terrain !== false);
   else cityTerrain.forEach(releaseTerrain);
-  if (zoom >= .008 && layers.landUse !== false) drawAirports(ctx,origin,zoom,width,height);
+  if (!interacting && zoom >= .008 && layers.landUse !== false) drawAirports(ctx,origin,zoom,width,height);
   const nextTiles = new Map();
   if (zoom >= .008) for (const region of regions) {
     const x = width/2 + (region.center.x-origin.x)*zoom;
     const y = height/2 + (origin.y-region.center.y)*zoom;
     const reach = 100000*zoom+tilePadding;
     if (x+reach < 0 || x-reach > width || y+reach < 0 || y-reach > height) continue;
-    const showBuildings = layers.buildings !== false && zoom >= .032;
+    const showBuildings = !interacting && layers.buildings !== false && zoom >= .032;
     if (!showBuildings && [layers.roads,layers.green,layers.water,layers.landUse].every(layer => layer === false)) continue;
     const detailReach = 10000*zoom+tilePadding;
-    const useDetail = zoom >= .032 && Math.abs(x-width/2) <= width/2+detailReach && Math.abs(y-height/2) <= height/2+detailReach;
+    const useDetail = !interacting && zoom >= .032 && Math.abs(x-width/2) <= width/2+detailReach && Math.abs(y-height/2) <= height/2+detailReach;
     const detail = useDetail ? visibleTiles(bundleIndex(region,'detail',repaint),detailTileWidth) : null;
     const regional = detail?.coversViewport ? [] : visibleTiles(bundleIndex(region,'regional',repaint),regionalTileWidth).ready;
     ctx.save();
@@ -300,22 +330,26 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
       for (const {left,top,size} of detail.ready) ctx.rect(left,top,size,size);
       ctx.clip('evenodd');
     }
-    drawTiles(regional);
+    drawTiles(regional,interacting);
     ctx.restore();
-    if (detail) drawTiles(detail.ready);
+    if (detail) drawTiles(detail.ready,false);
   }
   const labels = [];
-  for (const [layer,{bundle,tileZoom,minZoom,maxZoom = Infinity,control = layer}] of Object.entries(geographyLayers)) {
-    if (zoom < minZoom || zoom >= maxZoom || !mapLayerEnabled(layers,control)) continue;
-    const {ready} = visibleTiles({bundle,...geographyIndexes[layer]},circumference/2**tileZoom);
-    for (const entry of ready) {
-      for (const label of entry.tile.labels) labels.push(label);
-      if (layer === 'zips') drawZipBoundary(entry);
+  if (!interacting) {
+    for (const [layer,{bundle,tileZoom,minZoom,maxZoom = Infinity,control = layer}] of Object.entries(geographyLayers)) {
+      if (zoom < minZoom || zoom >= maxZoom || !mapLayerEnabled(layers,control)) continue;
+      const {ready} = visibleTiles({bundle,...geographyIndexes[layer]},circumference/2**tileZoom);
+      for (const entry of ready) {
+        for (const label of entry.tile.labels) labels.push(label);
+        if (layer === 'zips') drawZipBoundary(entry);
+      }
     }
   }
   wantedTiles = nextTiles;
-  for (const key of decodedTiles.keys()) {
-    if (!wantedTiles.has(key)) decodedTiles.delete(key);
+  if (!interacting) {
+    for (const key of decodedTiles.keys()) {
+      if (!wantedTiles.has(key)) decodedTiles.delete(key);
+    }
   }
   readVisibleTiles(repaint);
   return labels;
@@ -373,10 +407,11 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
     return {ready,coversViewport};
   }
 
-  function drawTiles(tiles) {
-    const showBuildings = layers.buildings !== false && zoom >= .032;
-    const showStreams = layers.water !== false && zoom >= streamZoom;
-    const showRoadDetail = zoom >= .032;
+  function drawTiles(tiles,fast = false) {
+    const showBuildings = !fast && layers.buildings !== false && zoom >= .032;
+    const showStreams = !fast && layers.water !== false && zoom >= streamZoom;
+    const showRoadDetail = !fast && zoom >= .032;
+    const showLandUse = !fast && layers.landUse !== false;
     const showRoads = layers.roads !== false;
     const enabled = {
       green:layers.green !== false,water:layers.water !== false,streams:showStreams,
@@ -389,7 +424,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
       }
       for (const [layer,paths] of Object.entries(tile.paths)) {
         if (tile.drawPaths[layer]) continue;
-        if (!(enabled[layer] ?? (layers.landUse !== false && Object.hasOwn(landUseStyles,layer)))) continue;
+        if (!(enabled[layer] ?? (showLandUse && Object.hasOwn(landUseStyles,layer)))) continue;
         Object.assign(tile.drawPaths,makePaths({[layer]:paths}));
         if (layer !== 'mainRoads') delete tile.paths[layer];
       }
@@ -405,7 +440,7 @@ export function drawBasemap(ctx, camera, width, height, layers, repaint) {
         ctx.fillStyle = '#215347';
         ctx.fill(green);
       }
-      if (layers.landUse !== false) drawLandUse(ctx,tile.drawPaths);
+      if (showLandUse) drawLandUse(ctx,tile.drawPaths);
       if (layers.water !== false) {
         if (showStreams) {
           ctx.strokeStyle = '#34718b';
