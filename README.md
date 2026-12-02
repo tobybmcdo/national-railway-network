@@ -1,6 +1,6 @@
 # National Railway Network
 
-A local Windows desktop game for designing and operating a railway network. The offline map covers the contiguous United States, with local detail around all eight starting cities. Construction uses geographic coordinates and meter-based geometry.
+A local desktop game for designing and operating a railway network. The offline map covers the contiguous United States, with local detail around all eight starting cities. Construction uses geographic coordinates and meter-based geometry.
 
 Select **U.S.** for the national view with state borders, major rivers, and lakes. Select **City** for main roads, then zoom further for local streets and building footprints. At close zoom, nearby carriageways blend into a single road surface. Ramps and access roads use narrower strokes. The **Map** tool has independent toggles for state borders, water, roads, buildings, terrain relief, and parks and woodland. Local street detail covers roughly 10 km across around each starting city, with terrain relief extending beyond that area. For sources and redistribution terms, see [Offline map data](src/basemap/LICENSE.md).
 
@@ -14,12 +14,23 @@ Place names progress from major cities to smaller towns and neighborhoods as you
 
 ## Run the game
 
-From the project folder with Node.js and npm installed:
+Open a terminal in the project folder with Node.js and npm installed.
+
+### Windows (PowerShell)
 
 ```powershell
 npm.cmd ci
 npm.cmd start
 ```
+
+### macOS (Terminal)
+
+```sh
+npm ci
+npm start
+```
+
+The current user-testing package is Windows-only. On macOS, use the commands above to launch the game from source. The macOS launch and test commands have yet to be verified on a Mac.
 
 The first installation needs access to npm and the Electron release download. The game and saves work offline after installation. Start with **New World** or open one of the three save slots. **Tutorial** walks through building and operating your first line.
 
@@ -27,9 +38,18 @@ For Codex development, restart the game once with `npm.cmd start` after installi
 
 ## Run tests
 
+### Windows (PowerShell)
+
 ```powershell
 npm.cmd test
 npm.cmd run test:desktop
+```
+
+### macOS (Terminal)
+
+```sh
+npm test
+npm run test:desktop
 ```
 
 The desktop smoke test uses an isolated window and temporary saves. It exercises city selection, construction, route setup, map layers, and saving.
