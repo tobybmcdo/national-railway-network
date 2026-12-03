@@ -10,6 +10,7 @@ async function start() {
   const store = createSaveStore(join(app.getPath('userData'), 'saves'));
   ipcMain.handle('save:load', (_event, slot, kind) => store.load(slot, kind));
   ipcMain.handle('save:write', (_event, slot, world, kind) => store.save(slot, world, kind));
+  ipcMain.handle('save:remove', (_event, slot, id) => store.remove(slot, id));
   ipcMain.handle('map:tile', (_event,bundle,id) => maps.readMapTile(bundle,id));
   ipcMain.handle('map:city-list', () => maps.listCityMaps());
   ipcMain.handle('map:city-index', (_event,bundle) => maps.readCityIndex(bundle));

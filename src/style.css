@@ -29,15 +29,30 @@ select option:is(:hover,:focus-visible){background:rgba(185,205,218,.12)}
 select:focus:not(:focus-visible){outline:none}
 .cursor-popup{position:fixed;z-index:10000;max-width:min(20rem,calc(100vw - 16px));border:1px solid #48687a;border-radius:var(--button-radius);background:#102d3d;color:var(--ink);box-shadow:0 4px 14px #03192680;font-size:.8rem}
 .dropdown-tooltip{padding:.3rem .55rem;text-align:center;overflow-wrap:anywhere;pointer-events:none}
-.route-color-menu{padding:.15rem}
-.route-color-menu button{padding:.25rem .5rem;background:transparent;color:#ff929b;font-size:inherit}
-.route-color-menu button:hover{background:#ffffff16}
+.cursor-delete-menu{padding:.15rem}
+.cursor-delete-menu button{padding:.25rem .5rem;background:transparent;color:#ff929b;font-size:inherit}
+.cursor-delete-menu button:hover{background:#ffffff16}
+.delete-world-dialog{width:min(25rem,calc(100% - 2rem));padding:1rem;border:0;border-radius:var(--window-radius);background:#102d3d;color:var(--ink);box-shadow:0 12px 40px #080e11aa}
+.delete-world-dialog::backdrop{background:#0009}
+.delete-world-dialog .row{justify-content:flex-end}
+.delete-world-dialog [role=alert]{color:#ff929b}
 input[type=checkbox]{accent-color:#b9cdda}
 h1,h2,h3,p{margin:0}
 p{line-height:1.5}
 small,.secondary{color:var(--muted)}
 #app,.game,.map{width:100vw;height:100vh}
 .game{display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+.tutorial-layer{position:fixed;inset:0;z-index:9999;pointer-events:none}
+.tutorial-shade{position:absolute;inset:0;width:100%;height:100%}
+.tutorial-guide:not([hidden]){position:absolute;top:0;left:0;display:grid;gap:.6rem;width:min(21rem,calc(100% - 20px));max-height:calc(100% - 20px);overflow:auto;padding:.75rem;background:#102d3d;border:1px solid #638079;border-radius:var(--window-radius);box-shadow:0 5px 20px #0008;pointer-events:auto}
+.tutorial-guide p{margin-top:.25rem;font-size:.88rem}
+.tutorial-guide .row button{padding:.3rem .65rem}
+.help-guides{align-items:stretch}
+[data-tutorial-target]{outline:2px solid #a5ecd9;outline-offset:2px}
+@media (prefers-reduced-motion:no-preference){
+  [data-tutorial-target],.tutorial-guide .primary{animation:tutorial-pulse 1.6s ease-in-out infinite}
+  @keyframes tutorial-pulse{50%{box-shadow:0 0 0 4px #9ee2c766}}
+}
 .toolbar,.statusbar,.row,.tabs{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem}
 .toolbar,.statusbar{padding:.55rem .8rem;background:#152522}
 .statusbar{justify-content:space-between}
@@ -238,6 +253,14 @@ button.info-button{display:grid;place-items:center;justify-self:start;width:1.5r
 .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:.7rem}
 .slots button{min-height:90px;text-align:left;display:grid;align-content:center;gap:.4rem}
 .city-map{width:min(760px,90vw);height:min(48vh,440px);border-radius:var(--window-radius)}
+.launch .world-setup,.launch .world-setup > .content{overflow:visible}
+.world-setup-fields input[type=text]{width:100%}
+.city-search-field{position:relative;min-width:0}
+.city-results{position:absolute;z-index:1;inset-inline:0;bottom:100%;max-height:min(16rem,36vh);overflow:auto;overscroll-behavior:contain;margin:0 0 .25rem;padding:.2rem;list-style:none;border:1px solid #638079;border-radius:var(--window-radius);background:#1a2b28;box-shadow:0 5px 15px #0008}
+.city-results li{padding:.3rem .45rem;border-radius:var(--button-radius);overflow-wrap:anywhere}
+.city-results [role=option]{cursor:pointer}
+.city-results [role=option]:is(:hover,[aria-selected=true]){background:#304b45}
+.city-no-results{color:var(--muted)}
 #notice{position:fixed;bottom:3.5rem;right:1rem;max-width:min(36rem,calc((100vw - 2rem)/1.18));margin-left:1rem;padding:.8rem 1rem;border-radius:var(--window-radius);background:#243f39;box-shadow:0 5px 15px #0008;pointer-events:none;transform-origin:right bottom}
 #notice:empty{display:none}
 :root[data-theme="contrast"]{--panel:#142527;--steel:#d7eaff;--muted:#c3dad9;--ink:#fff}

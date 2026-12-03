@@ -14,10 +14,15 @@ import { drawMap, drawRouteSymbol, elevatedTrackEdgeColor, layerOptions, railPow
 import { clearMapTiles, landUseStyles } from './basemap.js';
 import { boundaryLayers, mapLayerEnabled } from './geography-layers.js';
 import { findToolPosition, toolGap } from './tool-layout.js';
+import { createTutorialSpotlight, overviewGuide, toolGuides } from './tutorial.js';
+import { collegeCityMaps, largeCityMaps } from './city-map-locations.js';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const saves = window.railwaySaves;
+const startingCities = [...largeCityMaps,...collegeCityMaps].map(({key,name,state,lat,lon}) => ({
+  key,name:state === 'DC' ? 'Washington, D.C.' : name,state,lat,lon,
+})).sort((a,b) => a.name.localeCompare(b.name) || a.state.localeCompare(b.state));
 const speeds = [0,1,5,20];
 const routeColorPresets = [
   ['Black','#000000'], ['Blue','#0000ff'], ['Deep Teal','#006a78'], ['Jade','#008c73'],
@@ -33,6 +38,9 @@ const tools = ['Projects','Build','Trains','Stations','Routes','Population','Met
 const windows = new Map();
 let slots = [];
 let world, slot, canvas, viewport, clock, hint, trackReadout, camera;
+const guideSeen = name => localStorage.getItem(`tutorial:${name}`) === 'seen';
+const guideProgress = new Map();
+let guide, guideArea, guideLayer, spotlight, guideTargets = [], guideFrame = 0, spotlightFrame = 0;
 let schedules = [];
 let speed = 0;
 let placement = null;
@@ -61,18 +69,18 @@ function element(tag, attrs = {}, ...children) {
 }
 const div = (style,...children) => element('div',{class:style},...children);
 const dropdownTooltip = element('div',{class:'cursor-popup dropdown-tooltip',hidden:'','aria-hidden':'true'});
-const routeColorMenu = element('div',{class:'cursor-popup route-color-menu',hidden:''});
+const cursorDeleteMenu = element('div',{class:'cursor-popup cursor-delete-menu',hidden:''});
 const dropdownTooltipDelay = 2000;
 let dropdownHover;
 let dropdownTooltipTimer;
-let colorMenuTarget;
-const deleteColor = action('Delete',() => {
-  const target = colorMenuTarget;
-  hideRouteColorMenu();
-  if (target?.swatch.isConnected) target.remove();
+let cursorDeleteTarget;
+const cursorDelete = action('Delete',() => {
+  const target = cursorDeleteTarget;
+  hideCursorDeleteMenu();
+  if (target?.control.isConnected) target.remove();
 });
-routeColorMenu.append(deleteColor);
-document.body.append(dropdownTooltip,routeColorMenu);
+cursorDeleteMenu.append(cursorDelete);
+document.body.append(dropdownTooltip,cursorDeleteMenu);
 function positionCursorPopup(popup,x,y) {
   const {width,height} = popup.getBoundingClientRect();
   const left = x+12+width <= window.innerWidth-8 ? x+12 : Math.max(8,x-width-12);
@@ -87,7 +95,7 @@ function hideDropdownTooltip() {
 }
 function queueDropdownTooltip(control,event) {
   hideDropdownTooltip();
-  if (control.matches(':open') || !routeColorMenu.hidden) return;
+  if (control.matches(':open') || !cursorDeleteMenu.hidden) return;
   dropdownHover = {control,x:event.clientX,y:event.clientY};
   dropdownTooltipTimer = setTimeout(() => {
     const label = control.selectedOptions[0]?.text;
@@ -97,33 +105,33 @@ function queueDropdownTooltip(control,event) {
     positionCursorPopup(dropdownTooltip,dropdownHover.x,dropdownHover.y);
   },dropdownTooltipDelay);
 }
-function hideRouteColorMenu() {
-  routeColorMenu.hidden = true;
-  colorMenuTarget = undefined;
+function hideCursorDeleteMenu() {
+  cursorDeleteMenu.hidden = true;
+  cursorDeleteTarget = undefined;
 }
-function showRouteColorMenu(event,swatch,remove) {
+function showCursorDeleteMenu(event,control,remove) {
   event.preventDefault();
   hideDropdownTooltip();
-  colorMenuTarget = {swatch,remove};
-  routeColorMenu.hidden = false;
-  const position = event.button === 2 ? event : swatch.getBoundingClientRect();
-  positionCursorPopup(routeColorMenu,position.clientX ?? position.left,position.clientY ?? position.bottom);
-  deleteColor.focus({preventScroll:true});
+  cursorDeleteTarget = {control,remove};
+  cursorDeleteMenu.hidden = false;
+  const position = event.button === 2 ? event : control.getBoundingClientRect();
+  positionCursorPopup(cursorDeleteMenu,position.clientX ?? position.left,position.clientY ?? position.bottom);
+  cursorDelete.focus({preventScroll:true});
 }
 function hideCursorPopups() {
   hideDropdownTooltip();
-  hideRouteColorMenu();
+  hideCursorDeleteMenu();
 }
 window.addEventListener('resize',hideCursorPopups);
 document.addEventListener('scroll',hideCursorPopups,true);
 document.addEventListener('pointerdown',event => {
-  if (!routeColorMenu.contains(event.target)) hideRouteColorMenu();
+  if (!cursorDeleteMenu.contains(event.target)) hideCursorDeleteMenu();
 },true);
 document.addEventListener('keydown',event => {
-  if (event.key !== 'Escape' || routeColorMenu.hidden) return;
+  if (event.key !== 'Escape' || cursorDeleteMenu.hidden) return;
   event.stopPropagation();
-  colorMenuTarget.swatch.focus({preventScroll:true});
-  hideRouteColorMenu();
+  cursorDeleteTarget.control.focus({preventScroll:true});
+  hideCursorDeleteMenu();
 },true);
 const p = text => element('p',{},text);
 const small = text => element('small',{},text);
@@ -303,6 +311,7 @@ async function readSlots() {
 }
 
 async function home() {
+  clearGuide();
   hideCursorPopups();
   cancelToolDrag?.();
   clearMapTiles();
@@ -322,6 +331,9 @@ async function home() {
   cards.forEach((card,index) => {
     const entry = slots[index];
     card.append(element('strong',{},`Save ${entry.id}`),small(entry.world?.name ?? (entry.error ? 'Unable to open' : 'Empty slot')));
+    if (entry.world) card.addEventListener('contextmenu',event => {
+      showCursorDeleteMenu(event,card,() => confirmWorldDeletion(entry,card));
+    });
   });
   const backdrop = element('img',{class:'home-map',src:'./basemap/home-map.png',alt:''});
   app.replaceChildren(element('section',{class:'launch home'},
@@ -337,6 +349,40 @@ async function home() {
         action('Tutorial',showTutorial)),
       div('slots',cards)))));
 }
+function confirmWorldDeletion(entry,card) {
+  const heading = element('h2',{id:'delete-world-title'},'Delete world?');
+  const description = element('p',{id:'delete-world-description'},
+    `Permanently delete “${entry.world.name}” from Save ${entry.id}, including its autosaves?`);
+  const errorMessage = element('small',{role:'alert',hidden:''});
+  const cancel = action('Cancel',() => dialog.close());
+  const confirm = action('Confirm delete',async () => {
+    confirm.disabled = cancel.disabled = true;
+    errorMessage.hidden = true;
+    try {
+      await saves.remove(entry.id,entry.world.id);
+    } catch (error) {
+      errorMessage.textContent = error.message;
+      errorMessage.hidden = false;
+      confirm.disabled = cancel.disabled = false;
+      return;
+    }
+    dialog.close();
+    await home();
+    app.querySelectorAll('.slots > button')[entry.id-1]?.focus();
+  },{primary:true});
+  const dialog = element('dialog',{class:'delete-world-dialog','aria-labelledby':heading.id,'aria-describedby':description.id},
+    div('stack',heading,description,errorMessage,div('row',cancel,confirm)));
+  dialog.addEventListener('cancel',event => {
+    if (confirm.disabled) event.preventDefault();
+  });
+  dialog.addEventListener('close',() => {
+    dialog.remove();
+    if (card.isConnected) card.focus({preventScroll:true});
+  },{once:true});
+  app.append(dialog);
+  dialog.showModal();
+  cancel.focus();
+}
 function showStartSettings() {
   const appearance = select([['standard','Standard'],['contrast','High contrast']],localStorage.getItem('appearance') ?? 'standard');
   appearance.addEventListener('change',() => {
@@ -347,14 +393,105 @@ function showStartSettings() {
     element('section',{class:'tool'},div('content stack',field('Appearance',appearance),action('Back',home)))));
 }
 function showTutorial() {
-  app.replaceChildren(element('section',{class:'launch'},element('h1',{},'Tutorial'),
-    element('section',{class:'tool'},div('content stack',
-      p('Pick a starting city and create a world. In Build, place two stations, then connect their endpoints with a track. Open Projects to review and build the project.'),
-      p('Drag to pan and scroll to zoom. Detailed offline maps cover 39 large cities. The optional college map add-on adds 74 more locations. Select City to see main roads, then zoom in four steps for building footprints. Use Map to toggle buildings or terrain relief.'),
-      p('Open Draft stations at the bottom of Stations to see which project each draft belongs to. Draft track and stations dim when you close Build.'),
-      p('Double-click built track or stations to delete them with Build closed or in Build’s Delete mode. Remove any saved route dependencies first.'),
-      p('Add a diesel train with enough cars for your service and short enough to fit the platforms. Open Routes, add the stations in order, and assign the train to at least one operating period. Run the clock to see service on the map.'),
-      action('Back',home)))));
+  const city = cities.find(city => city.name === 'Atlanta');
+  startWorld(null,newWorld(city,'Tutorial · Atlanta'),{center:city,zoom:.024});
+  if (guideSeen('Overview')) openTool('Help');
+  else startGuide('Overview');
+}
+function clearGuide() {
+  guide = null;
+  cancelAnimationFrame(guideFrame);
+  cancelAnimationFrame(spotlightFrame);
+  guideFrame = 0;
+  spotlightFrame = 0;
+  for (const target of guideTargets) target.removeAttribute('data-tutorial-target');
+  guideTargets = [];
+  if (guideArea) guideArea.hidden = true;
+  if (guideLayer) guideLayer.hidden = true;
+}
+function paintGuideSpotlight() {
+  const panel = windows.get(guide.name)?.panel;
+  const fallback = panel?.querySelector('header') ?? app.querySelector('.toolbar');
+  spotlight.paint(guideArea,guideTargets,fallback);
+}
+function trackGuideSpotlight() {
+  if (!guide) return;
+  paintGuideSpotlight();
+  spotlightFrame = requestAnimationFrame(trackGuideSpotlight);
+}
+function guideControls(scope, selector) {
+  if (!Array.isArray(selector)) return [...scope.querySelectorAll(selector)];
+  const [tag,...labels] = selector;
+  return [...scope.querySelectorAll(tag)]
+    .filter(node => labels.includes(node.getAttribute('aria-label') ?? node.textContent.trim()));
+}
+function updateGuideTargets(reveal = false) {
+  if (!guide) return;
+  cancelAnimationFrame(guideFrame);
+  guideFrame = requestAnimationFrame(() => {
+    guideFrame = 0;
+    const {name,index,steps} = guide;
+    const [, , target, {extra} = {}] = steps[index];
+    const panel = windows.get(name)?.panel;
+    const scope = panel ?? app;
+    const matches = guideControls(scope,target);
+    if (extra) matches.push(...app.querySelectorAll(extra));
+    for (const node of guideTargets) if (!matches.includes(node)) node.removeAttribute('data-tutorial-target');
+    guideTargets = matches;
+    for (const node of matches) node.setAttribute('data-tutorial-target','');
+    if (reveal) matches.find(node => panel?.contains(node))?.scrollIntoView({block:'nearest'});
+    paintGuideSpotlight();
+  });
+}
+function showGuidePages(name, pages) {
+  const panel = windows.get(name)?.panel;
+  if (!panel) return;
+  for (const page of pages) {
+    const controls = guideControls(panel,['button,summary',page]);
+    const control = controls.find(node => node.dataset.projectId && node.dataset.projectId === selectedProject) ?? controls[0];
+    if (control && !control.disabled && control.getAttribute('aria-pressed') !== 'true' &&
+        !control.matches('details[open] > summary')) control.click();
+  }
+}
+function startGuide(name, replay = false) {
+  if (guide?.name === name && !replay) return;
+  clearGuide();
+  const steps = name === 'Overview' ? overviewGuide : toolGuides[name];
+  guide = {name,steps,index:replay ? 0 : guideProgress.get(name) ?? 0};
+  guideArea.hidden = false;
+  guideLayer.hidden = false;
+  const title = element('strong');
+  const instruction = p('');
+  const announcement = element('div',{'aria-live':'polite','aria-atomic':'true'},title,instruction);
+  function showStep() {
+    const [heading, description,,{pages = []} = {}] = steps[guide.index];
+    title.textContent = `${name === 'Overview' ? 'Interface tour' : name + ' guide'} · ${guide.index+1}/${steps.length} · ${heading}`;
+    instruction.textContent = description;
+    back.disabled = guide.index === 0;
+    next.textContent = guide.index === steps.length-1 ? 'Finish' : 'Next';
+    guideProgress.set(name,guide.index);
+    showGuidePages(name,pages);
+    updateGuideTargets(true);
+  }
+  function finish() {
+    localStorage.setItem(`tutorial:${name}`,'seen');
+    guideProgress.delete(name);
+    clearGuide();
+    if (name === 'Overview' && slot === null) return home();
+    const panel = windows.get(name)?.panel;
+    const button = [...document.querySelectorAll('.toolbar > button')].find(button => button.textContent === name);
+    (panel?.querySelector('header button') ?? button)?.focus();
+  }
+  const back = action('Back',() => { guide.index--; showStep(); });
+  const next = action('Next',() => {
+    if (guide.index === steps.length-1) return finish();
+    guide.index++;
+    showStep();
+  },{primary:true});
+  guideArea.replaceChildren(announcement,div('row',back,next,action('Skip',finish,{label:'Skip guide'})));
+  showStep();
+  spotlightFrame = requestAnimationFrame(trackGuideSpotlight);
+  next.focus({preventScroll:true});
 }
 function pickCity(initialSlot) {
   const choices = slots.filter(entry => !entry.world && !entry.error);
@@ -362,30 +499,99 @@ function pickCity(initialSlot) {
     tell('All three save slots are occupied.');
     return;
   }
-  let city = cities[0];
-  const citySelect = select(cities.map((item,index) => [index,item.name]),0);
+  const defaultCity = startingCities.find(city => city.key === 'washington');
+  const cityLabel = city => city.state === 'DC' ? city.name : `${city.name}, ${city.state}`;
+  const citySearch = input('text','',{placeholder:cityLabel(defaultCity),autocomplete:'off',role:'combobox',
+    'aria-autocomplete':'list','aria-expanded':'false','aria-controls':'starting-city-results'});
+  const cityResults = element('ul',{id:'starting-city-results',class:'city-results',role:'listbox','aria-label':'Starting cities',hidden:''});
+  let city = defaultCity;
+  let matches = [];
+  let activeIndex = 0;
   const slotSelect = select(choices.map(entry => [entry.id,`Save ${entry.id}`]),initialSlot ?? choices[0].id);
   const name = input('text','',{maxlength:60,placeholder:'Use the starting city name'});
   const picker = element('canvas',{class:'map city-map','aria-label':'Map of starting cities'});
+  const create = action('Create World',async () => {
+    if (loading || !city) return;
+    loading = true;
+    try {
+      const id = Number(slotSelect.value);
+      const {name:cityName,lat,lon} = city;
+      const created = newWorld({name:cityName,lat,lon},name.value.trim() || cityName);
+      await saves.save(id,created);
+      startWorld(id,created);
+    } finally { loading = false; }
+  },{primary:true});
+  function activateCity(index, reveal = false) {
+    cityResults.children[activeIndex]?.setAttribute('aria-selected','false');
+    activeIndex = index;
+    city = matches[index];
+    create.disabled = !city;
+    const option = city && cityResults.children[index];
+    if (option) {
+      option.setAttribute('aria-selected','true');
+      citySearch.setAttribute('aria-activedescendant',option.id);
+      if (reveal) option.scrollIntoView({block:'nearest'});
+    } else citySearch.removeAttribute('aria-activedescendant');
+  }
+  function filterCities() {
+    const words = citySearch.value.trim().toLowerCase().split(/[\s,]+/).filter(Boolean);
+    matches = startingCities.filter(city => words.every(word =>
+      `${city.name} ${city.state}`.toLowerCase().includes(word)));
+    cityResults.replaceChildren(...matches.map((item,index) => element('li',
+      {id:`starting-city-${item.key}`,role:'option','data-index':index,'aria-selected':'false'},cityLabel(item))));
+    if (!matches.length) cityResults.append(element('li',{class:'city-no-results'},'No matching cities'));
+    cityResults.scrollTop = 0;
+    activateCity(Math.max(0,matches.indexOf(city)));
+  }
+  function showCityResults(show) {
+    cityResults.hidden = !show;
+    citySearch.setAttribute('aria-expanded',show);
+    if (show) filterCities();
+    else citySearch.removeAttribute('aria-activedescendant');
+  }
+  function chooseCity(item) {
+    city = item;
+    citySearch.value = cityLabel(item);
+    create.disabled = false;
+    showCityResults(false);
+    citySearch.blur();
+  }
+  citySearch.addEventListener('focus',() => showCityResults(true));
+  citySearch.addEventListener('blur',() => showCityResults(false));
+  citySearch.addEventListener('click',() => { if (cityResults.hidden) showCityResults(true); });
+  citySearch.addEventListener('input',() => showCityResults(true));
+  citySearch.addEventListener('keydown',event => {
+    if (event.key === 'Escape' && !cityResults.hidden) {
+      event.preventDefault();
+      showCityResults(false);
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (cityResults.hidden) showCityResults(true);
+      else if (matches.length) activateCity(Math.max(0,Math.min(matches.length-1,
+        activeIndex + (event.key === 'ArrowDown' ? 1 : -1))),true);
+    } else if (event.key === 'Enter' && !cityResults.hidden && city) {
+      event.preventDefault();
+      chooseCity(city);
+    }
+  });
+  cityResults.addEventListener('mousedown',event => {
+    if (event.target.closest('[role=option]')) event.preventDefault();
+  });
+  cityResults.addEventListener('click',event => {
+    const option = event.target.closest('[data-index]');
+    if (option) chooseCity(matches[Number(option.dataset.index)]);
+  });
   app.replaceChildren(element('section',{class:'launch'},element('h1',{},'Pick your city'),picker,
-    element('section',{class:'tool'},div('content stack',
-      div('fields',field('Starting city',citySelect),field('Save slot',slotSelect),field('World name',name)),
-      div('row',action('Back',home),action('Create World',async () => {
-        if (loading) return;
-        loading = true;
-        try {
-          const id = Number(slotSelect.value);
-          const created = newWorld(city,name.value.trim() || city.name);
-          await saves.save(id,created);
-          startWorld(id,created);
-        } finally { loading = false; }
-      },{primary:true}))))));
+    element('section',{class:'tool world-setup'},div('content stack',
+      div('fields world-setup-fields',field('World name',name),
+        div('city-search-field',field('Starting city',citySearch),cityResults)),
+      field('Save slot',slotSelect),
+      div('row',action('Back',home),create)))));
   let pickerProjection;
   function draw() {
     const zoom = Math.min(picker.clientWidth/6800000,picker.clientHeight/4200000);
     pickerProjection = drawMap(picker,{center:{lat:38.8,lon:-96},zoom},null,{picker:true});
   }
-  citySelect.addEventListener('change',() => { city = cities[Number(citySelect.value)]; });
   picker.addEventListener('click',event => {
     const rect = picker.getBoundingClientRect();
     const index = cities.findIndex(item => {
@@ -393,8 +599,8 @@ function pickCity(initialSlot) {
       return Math.hypot(point.x-event.clientX+rect.left,point.y-event.clientY+rect.top) < 14;
     });
     if (index >= 0) {
-      citySelect.value = index;
-      citySelect.dispatchEvent(new Event('change',{bubbles:true}));
+      const selected = startingCities.find(item => item.name === cities[index].name);
+      if (selected) chooseCity(selected);
     }
   });
   draw();
@@ -413,6 +619,7 @@ function showUS(schedule = repaint) {
   schedule();
 }
 function startWorld(id, value, view) {
+  clearGuide();
   slot = id;
   world = value;
   const renamed = new Map();
@@ -461,7 +668,7 @@ function startWorld(id, value, view) {
     speedButtons.forEach((button,index) => button.setAttribute('aria-pressed',rate === speeds[index]));
   },{active:rate === 0}));
   const toolbar = div('toolbar',action('Home',async () => {
-    await saves.save(slot,world);
+    if (slot !== null) await saves.save(slot,world);
     await home();
   }),tools.map(name => Object.hasOwn(renderers,name)
     ? action(name,() => toggleTool(name))
@@ -470,7 +677,11 @@ function startWorld(id, value, view) {
     element('strong',{},world.name),
     trackKeyView(),
     div('row',clock,speedButtons));
-  app.replaceChildren(div('game',toolbar,viewport,status));
+  guideArea = element('aside',{class:'tutorial-guide','aria-label':'Tutorial',hidden:''});
+  guideLayer = element('div',{class:'tutorial-layer',hidden:''});
+  spotlight = createTutorialSpotlight();
+  guideLayer.append(spotlight.shade,guideArea);
+  app.replaceChildren(div('game',toolbar,viewport,status,guideLayer));
   updateTrackKey();
   bindMap();
   if (view || world.stations.length || world.tracks.length || world.projects.some(project => project.items.length)) repaint();
@@ -1086,7 +1297,7 @@ function restoreConstruction(redo) {
   tell(redo ? 'Construction change redone.' : 'Construction change undone.',true);
 }
 
-const renderers = { Build:buildView,Projects:projectView,Trains:trainView,Stations:stationView,Routes:routeView,Map:mapView,Settings:settingsView };
+const renderers = { Build:buildView,Projects:projectView,Trains:trainView,Stations:stationView,Routes:routeView,Map:mapView,Settings:settingsView,Help:helpView };
 let cancelToolDrag;
 const toolBounds = () => ({width:viewport.clientWidth,height:viewport.clientHeight});
 const toolRect = panel => ({
@@ -1140,11 +1351,15 @@ const toolResize = new ResizeObserver(entries => {
   }
 });
 function closeTool(name) {
-  if (name === 'Routes') hideRouteColorMenu();
+  if (name === 'Routes') hideCursorDeleteMenu();
   const {panel} = windows.get(name);
   toolResize.unobserve(panel);
   panel.remove();
   windows.delete(name);
+  if (guide?.name === name) {
+    clearGuide();
+    queueRepaint();
+  }
   if ((name === 'Build' && !placement?.customLength) || (name === 'Stations' && placement?.customLength)) {
     placement = null;
     cancelPlacement();
@@ -1245,7 +1460,7 @@ function toggleTool(name) {
     closeTool(name);
   } else openTool(name);
 }
-function openTool(name) {
+function openTool(name, {introduce = true} = {}) {
   cancelToolDrag?.();
   if (name === 'Build' && placement?.customLength) {
     const stations = windows.get('Stations');
@@ -1282,6 +1497,7 @@ function openTool(name) {
     renderedTab = state.tab;
     fitToolContent(panel,compact,preferredWidth,preferredPosition);
     if (compact) fittedHeight = panel.offsetHeight;
+    if (guide?.name === name) updateGuideTargets();
   };
   let settleAnimation;
   const settle = (target, fallback) => {
@@ -1355,6 +1571,7 @@ function openTool(name) {
   toolResize.observe(panel);
   render();
   if (name === 'Build') repaint();
+  if (introduce && slot !== null && guide?.name !== 'Overview' && !guideSeen(name)) startGuide(name);
 }
 function tabs(names, selected, change) {
   return div('tabs',names.map(name => action(name,() => change(name),{active:selected === name})));
@@ -1720,15 +1937,17 @@ function buildView(state, render, custom = false) {
 }
 function projectView(state, render) {
   const name = input('text','',{placeholder:'Project name',maxlength:60});
-  const rows = world.projects.map(item => div('entry',
-    div('',element('strong',{},item.name),small(`${item.items.length} items`)),
-    action('Details',() => {
+  const rows = world.projects.map(item => {
+    const details = action('Details',() => {
       selectedProject = item.id;
       state.projectId = item.id;
       render();
       refresh('Build');
       repaint();
-    })));
+    });
+    details.dataset.projectId = item.id;
+    return div('entry',div('',element('strong',{},item.name),small(`${item.items.length} items`)),details);
+  });
   const project = world.projects.find(item => item.id === state.projectId);
   if (!project) return [div('row',field('New project name',name),action('Create',() => {
     editConstruction(() => { state.projectId = createProject(name.value.trim() || undefined).id; });
@@ -1889,6 +2108,7 @@ function trainView(state, render) {
       added();
     });
     purchase.classList.add('train-catalog-action');
+    purchase.dataset.trainModel = model.id;
     return div('entry train-catalog-entry',element('strong',{},model.name),field('Cars',cars,{shiftStep:10}),
       div('',small(`${infrastructure} · ${power} · ${formatSpeed(model.speed,world.units)}`),length),purchase);
   })];
@@ -1979,7 +2199,7 @@ function routeColorField(state,updatePreview) {
       const label = `Custom color ${hex.toUpperCase()}`;
       const button = swatch(hex,label);
       button.title = `${label} · Right-click for options`;
-      button.addEventListener('contextmenu',event => showRouteColorMenu(event,button,() => {
+      button.addEventListener('contextmenu',event => showCursorDeleteMenu(event,button,() => {
         storeRouteColors(world.colors.filter(color => color.toLowerCase() !== hex));
         savedColors.splice(savedColors.indexOf(hex),1);
         saved.delete(hex);
@@ -2129,7 +2349,7 @@ function routeSymbolCanvas(route,className,label) {
 }
 
 function routeView(state, render) {
-  hideRouteColorMenu();
+  hideCursorDeleteMenu();
   if (!state.draft) {
     return [action('Create route',() => {
       state.draft = {id:crypto.randomUUID(),name:'',color:'#69ddb2',letter:'',shape:'Circle',type:'Regional',
@@ -2442,7 +2662,9 @@ function settingsView(state, render) {
   });
   async function readSnapshots() {
     state.snapshots = await Promise.all(['auto','previous'].map(async type => ({type,snapshot:await saves.load(slot,type)})));
-    if (world) render();
+    if (windows.get('Settings')?.state !== state) return;
+    render();
+    if (guide?.name === 'Settings' && guide.steps[guide.index][3]?.pages?.includes('View autosaves')) updateGuideTargets(true);
   }
   const finances = switchToggle('Finances',world.financesEnabled === true,value => {
     world.financesEnabled = value;
@@ -2472,8 +2694,10 @@ function settingsView(state, render) {
   units.firstElementChild.setAttribute('aria-label','Use imperial units');
   units.prepend(element('span',{},'Metric'));
   units.append(element('span',{},'Imperial'));
-  return [field('Appearance',appearance),units,field('Train assignment',assignment),div('settings-option',finances,
-    small('Catalog train purchases use your budget when enabled.')),action('Save game',async () => {
+  const preferences = [field('Appearance',appearance),units,field('Train assignment',assignment),
+    div('settings-option',finances,small('Catalog train purchases use your budget when enabled.'))];
+  if (slot === null) return [...preferences,p('Create a world from Home to use saves and autosaves.')];
+  return [...preferences,action('Save game',async () => {
     await saves.save(slot,world);
     tell('Game saved.');
   },{primary:true}),action('Create autosave now',async () => {
@@ -2481,7 +2705,7 @@ function settingsView(state, render) {
     await readSnapshots();
     tell('Autosave created.');
   }),action('View autosaves',readSnapshots),
-  ...(state.snapshots ?? []).map(({type,snapshot}) => div('entry',
+  ...(state.snapshots ?? []).map(({type,snapshot}) => div('entry save-snapshot',
     div('',element('strong',{},type === 'auto' ? 'Latest autosave' : 'Previous autosave'),
       small(snapshot ? `${snapshot.name} · ${new Date(snapshot.savedAt).toLocaleString()}` : 'No snapshot')),
     snapshot ? action('Restore',() => {
@@ -2495,6 +2719,21 @@ function settingsView(state, render) {
     element('a',{href:'https://catalog.data.gov/dataset/fs-national-forests-dataset-us-forest-service-proclaimed-forests',target:'_blank',rel:'noopener'},'U.S. Forest Service'),
     ' · Names: ',
     element('a',{href:'https://www.geonames.org/',target:'_blank',rel:'noopener'},'GeoNames'))];
+}
+
+function helpView() {
+  const guides = div('row help-guides',
+    action('Interface tour',() => startGuide('Overview',true)),
+    ...Object.keys(toolGuides).map(name => action(name,() => {
+      openTool(name,{introduce:false});
+      if (windows.has(name)) startGuide(name,true);
+    },{label:`Replay ${name} guide`})));
+  return [title('Tutorials'),guides,title('Map and construction controls'),
+    p('Drag the map to pan. Scroll or use + and − to zoom. City returns to your starting city, and U.S. opens the national view.'),
+    p('Press Esc to cancel an active placement. With Build or Projects open, use Ctrl+Z to undo and Ctrl+Shift+Z to redo construction.'),
+    p('Double-click built infrastructure in Build’s Delete mode or with Build closed. Remove any route dependencies first.'),
+    title('If a train does not depart'),
+    p('Check that the project is built, the stops are connected, and the train fits the platforms. In Routes, check the assigned train type and compare the clock with the enabled demand periods.')];
 }
 
 window.addEventListener('resize',() => {
@@ -2516,11 +2755,11 @@ setInterval(() => {
   queueRepaint();
 },100);
 setInterval(() => {
-  if (!world) return;
+  if (!world || slot === null) return;
   saves.save(slot,world,'auto').catch(error => tell(error.message));
 },45000);
 const devReload = window.railwayDevReload;
-devReload?.onRequest(() => devReload.ready(world ? {slot,world,camera} : null));
+devReload?.onRequest(() => devReload.ready(world && slot !== null ? {slot,world,camera} : null));
 async function openInitialView() {
   const checkpoint = await devReload?.resume();
   if (checkpoint) startWorld(checkpoint.slot,checkpoint.world,checkpoint.camera);

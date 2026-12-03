@@ -16,6 +16,7 @@ app.whenReady().then(async () => {
   const store = createSaveStore(directory);
   ipcMain.handle('save:load', (_event, ...args) => store.load(...args));
   ipcMain.handle('save:write', (_event, ...args) => store.save(...args));
+  ipcMain.handle('save:remove', (_event, ...args) => store.remove(...args));
   const tileRequests = [];
   let activeReads = 0;
   let maxActiveReads = 0;
@@ -35,6 +36,7 @@ app.whenReady().then(async () => {
   const window = new BrowserWindow({
     show: false, width: 1390, height: 880,
     webPreferences: {
+      partition:'railway-smoke',
       preload: join(__dirname, '../src/preload.cjs'), sandbox: true, contextIsolation: true,
       backgroundThrottling:false, additionalArguments:['--railway-dev-reload'],
     },
@@ -55,6 +57,265 @@ app.whenReady().then(async () => {
       throw new Error(`Renderer evaluation failed: ${code.slice(0,240)}\n${errors.join('\n')}`,{cause:error});
     }
   };
+  async function waitFor(selector) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await run(`!!document.querySelector(${JSON.stringify(selector)})`)) return;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    throw Error(`Timed out waiting for ${selector}. ${errors.join(' ')}`);
+  }
+  const click = (text, selector = '#app') => run(`(() => {
+    const button = [...document.querySelectorAll(${JSON.stringify(selector + ' button')})].find(b => b.textContent.trim() === ${JSON.stringify(text)});
+    if (!button || button.disabled) throw Error('Button unavailable: ' + ${JSON.stringify(text)});
+    button.click();
+  })()`);
+  const tool = name => `section[aria-label="${name}"]`;
+  if (process.argv.includes('--starting-cities')) {
+    web.debugger.attach('1.3');
+    await web.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+    const {largeCityMaps,collegeCityMaps} = await import('../src/city-map-locations.js');
+    await waitFor('.home');
+    await click('New World');
+    await waitFor('.city-search-field');
+    const picker = '.city-search-field input[role=combobox]';
+    const options = () => run(`[...document.querySelectorAll('.city-results [role=option]')].map(
+      option => [option.id.replace('starting-city-',''),option.textContent])`);
+    const search = value => run(`(() => {
+      const field = document.querySelector('${picker}');
+      field.focus();
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+    })()`);
+    assert.ok(await run(`document.querySelector('.city-results').hidden`));
+    assert.ok(await run(`(() => {
+      const [left,right] = [...document.querySelectorAll('.world-setup-fields input')].map(input => input.getBoundingClientRect());
+      return left.right < right.left && left.width === right.width && left.height === right.height;
+    })()`),'World name and starting city are equal-sized fields');
+    await run(`document.querySelector('${picker}').focus()`);
+    assert.deepEqual(new Set((await options()).map(([key]) => key)),
+      new Set([...largeCityMaps,...collegeCityMaps].map(city => city.key)));
+    assert.equal(await run(`document.querySelector('${picker}').value`),'');
+    assert.ok(await run(`(() => {
+      const list = document.querySelector('.city-results');
+      list.scrollTop = 100;
+      return !list.hidden && list.scrollTop > 0 && document.activeElement.matches('${picker}');
+    })()`),'The empty field opens a scrollable list');
+    await search('Newark');
+    assert.deepEqual(await options(),[['newark-de','Newark, DE'],['newark-nj','Newark, NJ']]);
+    await run(`document.querySelector('.world-setup-fields > label input').focus()`);
+    assert.ok(await run(`document.querySelector('.city-results').hidden`));
+    await search('not a cataloged city');
+    assert.equal(await run(`document.querySelector('.city-no-results').textContent`),'No matching cities');
+    assert.ok(await run(`[...document.querySelectorAll('button')].find(button => button.textContent === 'Create World').disabled`));
+    await search('NEWARK');
+    await run(`(() => {
+      const input = document.querySelector('${picker}');
+      for (const key of ['ArrowDown','Enter']) input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+    })()`);
+    assert.equal(await run(`document.querySelector('${picker}').value`),'Newark, NJ');
+    assert.ok(await run(`document.querySelector('.city-results').hidden`));
+    await click('Create World');
+    await waitFor('#viewport');
+    assert.deepEqual((await store.load(1)).city,{name:'Newark',lat:40.7357,lon:-74.1724});
+    assert.deepEqual(errors,[]);
+    web.debugger.detach();
+    console.log('Starting city search and dropdown smoke test passed');
+    return;
+  }
+  if (process.argv.includes('--delete-world')) {
+    const { cities, newWorld } = await import('../src/railway.js');
+    const saved = newWorld(cities[0],'Delete test');
+    const other = newWorld(cities[1],'Keep test');
+    await store.save(1,saved);
+    await store.save(1,saved,'auto');
+    await store.save(1,saved,'auto');
+    await store.save(2,other,'auto');
+    await assert.rejects(store.remove(1,other.id),/slot has changed/);
+    await window.loadFile(join(__dirname,'../src/index.html'));
+    await waitFor('.home');
+    const menu = '.cursor-delete-menu:not([hidden])';
+    const dialog = '.delete-world-dialog[open]';
+    const rightClick = index => run(`document.querySelectorAll('.slots button')[${index}].dispatchEvent(
+      new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2,clientX:250,clientY:200}))`);
+    async function waitForEmptySlot(index) {
+      const empty = `document.querySelectorAll('.slots button small')[${index}]?.textContent === 'Empty slot'`;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await run(empty)) return;
+        await new Promise(resolve => setTimeout(resolve,30));
+      }
+      assert.fail('Home did not refresh the deleted slot');
+    }
+    await rightClick(2);
+    assert.equal(await run(`!!document.querySelector('${menu}')`),false,'Empty slots offer no delete action');
+    await rightClick(0);
+    await waitFor(menu);
+    assert.ok(await run(`(() => {
+      const {left,top} = document.querySelector('${menu}').getBoundingClientRect();
+      return left > 250 && top > 200;
+    })()`));
+    await click('Delete',menu);
+    await waitFor(dialog);
+    assert.equal((await store.load(1)).id,saved.id,'Opening confirmation preserves the save');
+    await click('Cancel',dialog);
+    assert.equal((await store.load(1)).id,saved.id,'Cancel preserves the save');
+    await rightClick(0);
+    await click('Delete',menu);
+    await click('Confirm delete',dialog);
+    await waitForEmptySlot(0);
+    for (const kind of ['manual','auto','previous']) assert.equal(await store.load(1,kind),null);
+    assert.equal((await store.load(2,'auto')).id,other.id,'Deletion preserves other worlds');
+    await rightClick(1);
+    await click('Delete',menu);
+    await click('Confirm delete',dialog);
+    await waitForEmptySlot(1);
+    assert.equal(await store.load(2,'auto'),null,'An autosave-only world can also be deleted');
+    assert.deepEqual(errors,[]);
+    console.log('Home world deletion smoke test passed');
+    return;
+  }
+  if (process.argv.includes('--tutorial')) {
+    const guide = '.tutorial-guide:not([hidden])';
+    const heading = () => run(`document.querySelector('${guide} strong')?.textContent ?? ''`);
+    await waitFor('.home');
+    await click('Tutorial');
+    assert.match(await heading(), /Interface tour · 1\/6/);
+    await waitFor('.map-controls button[data-tutorial-target]');
+    const spotlight = () => run(`(() => {
+      const target = document.querySelector('[data-tutorial-target]');
+      const a = target.getBoundingClientRect();
+      const b = document.querySelector('${guide}').getBoundingClientRect();
+      const x = (a.left+a.right)/2, y = (a.top+a.bottom)/2;
+      return {
+        mask: !!document.querySelector('.tutorial-shade mask path[d^="M"]'),
+        clickable: target.contains(document.elementFromPoint(x,y)),
+        inside: b.left >= 0 && b.top >= 0 && b.right <= innerWidth && b.bottom <= innerHeight,
+        gap: Math.max(a.left-b.right,b.left-a.right,a.top-b.bottom,b.top-a.bottom),
+        mapTop: document.querySelector('#viewport').getBoundingClientRect().top,
+        toolbarBottom: document.querySelector('.toolbar').getBoundingClientRect().bottom,
+      };
+    })()`);
+    for (let step = 1; step <= 2; step++) {
+      if (step === 2) {
+        await click('Next',guide);
+        await waitFor('.toolbar button[data-tutorial-target]');
+      }
+      const position = await spotlight();
+      assert.ok(position.mask && position.clickable && position.inside);
+      assert.ok(position.gap >= 0 && position.gap <= 20,`Step ${step} spotlight gap: ${position.gap}px`);
+      assert.equal(position.mapTop,position.toolbarBottom,'The guide does not shift the map');
+    }
+    const toolbarPixel = {x:850,y:12,width:2,height:2};
+    const dimmed = (await web.capturePage(toolbarPixel)).toBitmap();
+    await run(`(async () => {
+      document.querySelector('.tutorial-shade').style.visibility = 'hidden';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    })()`);
+    const original = (await web.capturePage(toolbarPixel)).toBitmap();
+    await run("document.querySelector('.tutorial-shade').style.visibility = ''");
+    assert.ok(dimmed[0] < original[0],`The shade darkens the toolbar (${dimmed[0]} vs ${original[0]})`);
+    await click('Back',guide);
+    for (let step = 1; step < 6; step++) await click('Next',guide);
+    await click('Finish',guide);
+    await waitFor('.home');
+    assert.equal(await run("!!document.querySelector('.tutorial-layer:not([hidden])')"),false);
+    assert.equal(await store.load(1),null,'The preview uses no save slot');
+    await click('Tutorial');
+    await waitFor(tool('Help'));
+    assert.equal(await heading(),'');
+    await click('Home','.toolbar');
+    await waitFor('.home');
+    await click('New World');
+    await click('Create World');
+    await waitFor('#viewport');
+    const activePage = name => run(`document.querySelector('${tool(name)} .tabs > button[aria-pressed="true"]')?.textContent`);
+    for (const name of ['Map','Build','Projects','Stations','Trains','Routes','Settings','Help']) {
+      await click(name,'.toolbar');
+      assert.ok((await heading()).startsWith(name + ' guide'),name);
+      if (name === 'Map') {
+        await waitFor(`${tool(name)} label[data-tutorial-target]`);
+        assert.equal(await run(`document.querySelector('${tool(name)} label[data-tutorial-target]').textContent`),'Roads');
+        await click('Next',guide);
+        await click(name,'.toolbar');
+        await click(name,'.toolbar');
+        assert.match(await heading(), /Map guide · 2\/3/);
+        await click('Next',guide);
+        await click('Finish',guide);
+      } else {
+        if (name === 'Build') {
+          await click('Next',guide);
+          assert.equal(await activePage(name),'Station');
+          await click('Next',guide);
+          assert.equal(await activePage(name),'Track');
+          await click('Next',guide);
+          assert.equal(await run(`document.querySelector('${tool(name)} button[aria-label="Delete"]').getAttribute('aria-pressed')`),'true');
+        }
+        if (name === 'Projects') {
+          await click('Create',tool(name));
+          await click('All projects',tool(name));
+          await click('Next',guide);
+          await waitFor(`${tool(name)} button[data-tutorial-target]`);
+          assert.equal(await run(`document.querySelector('${tool(name)} button[data-tutorial-target]').textContent`),'Build project');
+        }
+        if (name === 'Stations') {
+          await click('Next',guide);
+          await waitFor(`${tool(name)} .station-drafts[open]`);
+        }
+        if (name === 'Trains') {
+          await click('Next',guide);
+          assert.equal(await activePage(name),'Fleet');
+          await click('Next',guide);
+          assert.equal(await activePage(name),'Custom');
+          await click('Back',guide);
+          assert.equal(await activePage(name),'Fleet');
+        }
+        if (name === 'Routes') {
+          assert.equal(await activePage(name),'Identity');
+          const routeName = `${tool(name)} .route-name-fields input[type=text]`;
+          await run(`(() => {
+            const name = document.querySelector('${routeName}');
+            name.value = 'Tutorial line';
+            name.dispatchEvent(new Event('input'));
+          })()`);
+          await click('Next',guide);
+          assert.equal(await activePage(name),'Stops');
+          await click('Next',guide);
+          assert.equal(await activePage(name),'Service');
+          await click('Back',guide);
+          await click('Back',guide);
+          assert.equal(await activePage(name),'Identity');
+          assert.equal(await run(`document.querySelector('${routeName}').value`),'Tutorial line');
+        }
+        if (name === 'Settings') {
+          await click('Next',guide);
+          await click('Next',guide);
+          await waitFor(`${tool(name)} .save-snapshot[data-tutorial-target]`);
+        }
+        await click('Skip',guide);
+      }
+      await click(name,'.toolbar');
+      await click(name,'.toolbar');
+      assert.equal(await heading(),'');
+      if (name !== 'Help') await click(name,'.toolbar');
+    }
+    await click('Map',tool('Help'));
+    assert.match(await heading(), /Map guide · 1\/3/);
+    await click('Skip',guide);
+    await click('Interface tour',tool('Help'));
+    assert.match(await heading(), /Interface tour · 1\/6/);
+    await click('Skip',guide);
+    await click('Home','.toolbar');
+    await waitFor('.home');
+    const saved = await store.load(1);
+    await window.loadFile(join(__dirname,'../src/index.html'));
+    await waitFor('.home');
+    await click('Save 1' + saved.name,'.slots');
+    await waitFor('#viewport');
+    await click('Map','.toolbar');
+    assert.equal(await heading(),'');
+    assert.deepEqual(errors,[]);
+    console.log('Tutorial and Help smoke test passed');
+    return;
+  }
   if (process.argv.includes('--city-maps')) {
     const installed = await maps.listCityMaps();
     assert.equal(installed.length,process.env.RAILWAY_SMOKE_COLLEGE_MAPS ? 105 : 31);
@@ -399,19 +660,6 @@ app.whenReady().then(async () => {
     const alphaAt = (x,y) => context.getImageData(Math.floor(canvas.width*x),Math.floor(canvas.height*y),1,1).data[3];
     return alphaAt(.5,.5) === 255 && alphaAt(.01,.01) < 255;
   })()`);
-  async function waitFor(selector) {
-    for (let attempt = 0; attempt < 100; attempt++) {
-      if (await run(`!!document.querySelector(${JSON.stringify(selector)})`)) return;
-      await new Promise(resolve => setTimeout(resolve, 30));
-    }
-    throw Error(`Timed out waiting for ${selector}. ${errors.join(' ')}`);
-  }
-  const click = (text, selector = '#app') => run(`(() => {
-    const button = [...document.querySelectorAll(${JSON.stringify(selector + ' button')})].find(b => b.textContent.trim() === ${JSON.stringify(text)});
-    if (!button || button.disabled) throw Error('Button unavailable: ' + ${JSON.stringify(text)});
-    button.click();
-  })()`);
-  const tool = name => `section[aria-label="${name}"]`;
   const field = (name, value, selector) => run(`(() => {
     const label = [...document.querySelectorAll(${JSON.stringify(selector + ' label')})].find(e => e.firstElementChild?.textContent === ${JSON.stringify(name)});
     const input = label?.querySelector('input,select');
@@ -495,10 +743,13 @@ app.whenReady().then(async () => {
   await waitFor('#viewport');
   assert.ok(await run(`!document.querySelector('#budget') &&
     ![...document.querySelectorAll('.toolbar button')].some(button => button.textContent === 'Finances')`));
-  for (const name of ['Population','Metrics','Help']) {
+  for (const name of ['Population','Metrics']) {
     await click(name,'.toolbar');
     assert.equal(await run(`!!document.querySelector(${JSON.stringify(tool(name))})`),false);
   }
+  await run(`for (const name of ['Map','Build','Projects','Stations','Trains','Routes','Settings','Help']) {
+    localStorage.setItem('tutorial:' + name,'seen');
+  }`);
   const topButton = '.toolbar button';
   assert.ok(await run("document.querySelector('.toolbar').getBoundingClientRect().height <= 40"),
     'The top toolbar fits in a compact single row');
@@ -1541,7 +1792,7 @@ app.whenReady().then(async () => {
       bubbles:true,cancelable:true,button:2,clientX:120,clientY:140,
     }));
     openMenu();
-    const menu = document.querySelector('.route-color-menu');
+    const menu = document.querySelector('.cursor-delete-menu');
     const remove = menu.querySelector('button');
     const {left,top} = menu.getBoundingClientRect();
     const opened = {hidden:menu.hidden,intact:swatch.isConnected && JSON.parse(localStorage.getItem(key)).includes('#654321'),

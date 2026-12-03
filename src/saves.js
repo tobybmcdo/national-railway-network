@@ -62,5 +62,18 @@ export function createSaveStore(directory) {
       pending = operation.catch(() => {});
       return operation;
     },
+    remove(slot, expectedId) {
+      const paths = ['previous','auto','manual'].map(kind => filename(slot,kind));
+      const operation = pending.then(async () => {
+        const current = await read(slot,'manual') ?? await read(slot,'auto');
+        if (!current || current.id !== expectedId) {
+          throw new Error('This save slot has changed. Reopen Home and try again.');
+        }
+        // Keep the visible save until the older snapshots are gone.
+        for (const path of paths) await rm(path,{force:true});
+      });
+      pending = operation.catch(() => {});
+      return operation;
+    },
   };
 }
