@@ -724,21 +724,26 @@ function updateStatus() {
 function activeDraft() {
   return world.projects.find(project => project.id === selectedProject);
 }
-function queueRepaint() {
+let queuedFullRepaint = false;
+function queueRepaint(dynamicOnly = false) {
+  if (!dynamicOnly) queuedFullRepaint = true;
   if (!repaintFrame) repaintFrame = requestAnimationFrame(time => {
     repaintFrame = 0;
+    const updateStaticScene = queuedFullRepaint;
+    queuedFullRepaint = false;
     if (zoomMotion) advanceZoom(time);
-    repaint(true);
+    repaint(true,!updateStaticScene);
     if (zoomMotion) queueRepaint();
   });
 }
-function repaint(fromFrame = false) {
+function repaint(fromFrame = false,dynamicOnly = false) {
   if ((mapDragging || zoomMotion) && !fromFrame) {
     queueRepaint();
     return;
   }
   if (repaintFrame) cancelAnimationFrame(repaintFrame);
   repaintFrame = 0;
+  queuedFullRepaint = false;
   if (!canvas?.isConnected || !world) return;
   const updatePreview = pendingMapPreview;
   pendingMapPreview = undefined;
@@ -754,6 +759,8 @@ function repaint(fromFrame = false) {
     repaint,
     dragging:mapDragging,
     zooming:!!zoomMotion,
+    cacheStaticScene:true,
+    dynamicOnly,
     drafts:visibleDraft?.items,preview,anchor:placement?.editTarget?.point ?? placement?.start?.trackPosition?.point ??
       hoveredConnection?.trackPosition?.point ?? (placement?.start?.laneMap ? undefined : placement?.start?.point),
     laneConnections:[placement?.start,placement?.end,hoveredConnection].filter(snap => snap?.laneMap),
@@ -2752,7 +2759,7 @@ window.addEventListener('keydown',event => {
 setInterval(() => {
   if (!world || !speed) return;
   world.clock += speed/10;
-  queueRepaint();
+  queueRepaint(true);
 },100);
 setInterval(() => {
   if (!world || slot === null) return;

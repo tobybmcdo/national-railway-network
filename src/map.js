@@ -26,6 +26,7 @@ export const railPowerStyles = {
 const metersPerDegree = mercator({lat:0,lon:1}).x;
 const basemapLayers = ['states','counties','zips','landUse','water','terrain','roads','buildings','green','cities'];
 const backgrounds = new WeakMap();
+const staticScenes = new WeakMap();
 const inactiveTrackLayers = new WeakMap();
 const inactiveDraftOpacity = .6;
 const zoomSnapshotScale = 1.25;
@@ -430,6 +431,19 @@ export function drawMap(canvas, camera, world, options = {}) {
     composite(background.labels);
     ctx.setTransform(dpi,0,0,dpi,0,0);
   }
+  const routeSignature = (options.routes ?? []).map(({route,period}) => `${route.id}:${period.id}`).join(',');
+  const staticSignature = `${signature}/${routeSignature}`;
+  const cachedScene = staticScenes.get(canvas);
+  if (options.dynamicOnly && cachedScene?.signature === staticSignature
+    && cachedScene.canvas.width === pixelsWide && cachedScene.canvas.height === pixelsHigh) {
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.clearRect(0,0,pixelsWide,pixelsHigh);
+    ctx.drawImage(cachedScene.canvas,0,0);
+    ctx.setTransform(dpi,0,0,dpi,0,0);
+    drawMovingTrains(ctx,projection.project,width,height,
+      mapLayerEnabled(layers,'trains') ? options.trains : []);
+    return projection;
+  }
   const {mark} = drawingTools(ctx,project,width,height);
   const localZoom = camera.zoom / Math.cos(camera.center.lat * Math.PI / 180);
   const margin = Math.max(100,50*localZoom);
@@ -787,13 +801,6 @@ export function drawMap(canvas, camera, world, options = {}) {
       occupiedLabels.push({left:x-half,right:x+half,top:y-extent,bottom:y+extent});
     }
   }
-  if (mapLayerEnabled(layers,'trains')) {
-    for (const {point,color} of options.trains ?? []) {
-      mark(point,8,'#031926');
-      mark(point,6,'#edf4f8');
-      mark(point,4,color);
-    }
-  }
   if (!interacting && stationLabels.length) {
     const routesByStation = new Map();
     for (const route of world.routes ?? []) {
@@ -810,5 +817,25 @@ export function drawMap(canvas, camera, world, options = {}) {
     }
     drawStationLabels(ctx,stationLabels,routesByStation,occupiedLabels,width,height);
   }
+  if (options.cacheStaticScene) {
+    const staticCanvas = cachedScene?.canvas ?? new OffscreenCanvas(pixelsWide,pixelsHigh);
+    if (staticCanvas.width !== pixelsWide) staticCanvas.width = pixelsWide;
+    if (staticCanvas.height !== pixelsHigh) staticCanvas.height = pixelsHigh;
+    const staticContext = staticCanvas.getContext('2d');
+    staticContext.setTransform(1,0,0,1,0,0);
+    staticContext.clearRect(0,0,pixelsWide,pixelsHigh);
+    staticContext.drawImage(canvas,0,0);
+    staticScenes.set(canvas,{canvas:staticCanvas,signature:staticSignature});
+  }
+  if (mapLayerEnabled(layers,'trains')) drawMovingTrains(ctx,project,width,height,options.trains);
   return projection;
+}
+
+function drawMovingTrains(ctx,project,width,height,trains = []) {
+  const {mark} = drawingTools(ctx,project,width,height);
+  for (const {point,color} of trains ?? []) {
+    mark(point,8,'#031926');
+    mark(point,6,'#edf4f8');
+    mark(point,4,color);
+  }
 }
