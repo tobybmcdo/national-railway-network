@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cities, newWorld, buildProject, buyCustomTrain, buyTrain, catalog, customEngines, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
+import { cities, newWorld, buildProject, buyCustomTrain, buyTrain, catalog, customEngines, distance, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
 import { compileServices, demandServicesFor, getActiveTrains, validateRoute } from '../src/simulation.js';
 import { createSaveStore } from '../src/saves.js';
 
@@ -529,10 +529,31 @@ test('street-running traffic changes travel time and train position by operating
   world.routes.push({id:'streetcar',name:'Streetcar',color:'#008888',stops:[a.id,b.id],
     services:{night:service,morning:service}});
   const [night,morning] = compileServices(world);
-  assert.ok(Math.abs(morning.plan.legs[0].travelMinutes / night.plan.legs[0].travelMinutes - 2) < 1e-6);
+  const congestionRatio = morning.plan.legs[0].travelMinutes / night.plan.legs[0].travelMinutes;
+  assert.ok(congestionRatio > 1 && congestionRatio < 2);
   const [earlyTrain] = getActiveTrains([night],1);
   const [peakTrain] = getActiveTrains([morning],361);
   assert.ok(earlyTrain.point.lon > peakTrain.point.lon);
+});
+
+test('trains accelerate after departure and brake before arrival', () => {
+  const {world,a,b} = fixture();
+  buildProject(world,'starter',{charge:false});
+  const unit = buyTrain(world,'diesel',2,{charge:false});
+  world.routes.push({id:'accelerating',name:'Accelerating',color:'#008888',stops:[a.id,b.id],
+    services:{night:{unitId:unit.id,interval:15}}});
+  const [service] = compileServices(world);
+  const leg = service.plan.legs[0];
+  assert.ok(leg.segments.some(segment => segment.motionProfile.phases.some(phase => phase.type === 'cruise')));
+  const origin = leg.segments[0].points[0];
+  const destination = leg.segments.at(-1).points.at(-1);
+  const positionAt = seconds => getActiveTrains([service],seconds/60)[0].point;
+  const distanceAfterFiveSeconds = distance(origin,positionAt(5));
+  const distanceAfterTenSeconds = distance(origin,positionAt(10));
+  const distanceTenSecondsBeforeArrival = distance(positionAt(leg.travelMinutes*60-10),destination);
+  const distanceFiveSecondsBeforeArrival = distance(positionAt(leg.travelMinutes*60-5),destination);
+  assert.ok(distanceAfterTenSeconds > distanceAfterFiveSeconds*2);
+  assert.ok(distanceTenSecondsBeforeArrival > distanceFiveSecondsBeforeArrival*2);
 });
 
 test('an unaffordable project keeps the draft and places no infrastructure', () => {

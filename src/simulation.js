@@ -62,13 +62,78 @@ function compileRouteServices(world,route) {
     }
     if (byType && !typeUnit) throw new Error('Choose an available train type.');
     const assignment = {...service,unitId:byType ? typeUnit.id : service.unitId};
-    return [{route,period,service,trainCount,plan:routePlan(world,route,countMode ? {...assignment,interval:15} : assignment,
-      period.trafficPeriod ?? period.id)}];
+    const plan = addAccelerationProfiles(routePlan(world,route,countMode ? {...assignment,interval:15} : assignment,
+      period.trafficPeriod ?? period.id));
+    return [{route,period,service,trainCount,plan}];
   });
 }
 
 export function compileServices(world) {
   return world.routes.flatMap(route => compileRouteServices(world,route));
+}
+
+const trainAcceleration = .65; // m/s², shared acceleration and service-braking rate
+
+function addAccelerationProfiles(plan) {
+  const legs = plan.legs.map(leg => {
+    const source = leg.segments;
+    const boundaries = new Array(source.length+1).fill(0);
+    for (let index = 1; index < source.length; index++) {
+      boundaries[index] = Math.min(source[index-1].speed,source[index].speed)/3.6;
+    }
+    for (let index = 0; index < source.length; index++) {
+      const reachable = Math.sqrt(boundaries[index]**2+2*trainAcceleration*source[index].length);
+      boundaries[index+1] = Math.min(boundaries[index+1],reachable);
+    }
+    for (let index = source.length-1; index >= 0; index--) {
+      const reachable = Math.sqrt(boundaries[index+1]**2+2*trainAcceleration*source[index].length);
+      boundaries[index] = Math.min(boundaries[index],reachable);
+    }
+    const segments = source.map((segment,index) => {
+      const motionProfile = segmentMotionProfile(segment.length,segment.speed/3.6,
+        boundaries[index],boundaries[index+1]);
+      return {...segment,motionProfile,minutes:motionProfile.durationSeconds/60};
+    });
+    return {...leg,segments,travelMinutes:segments.reduce((sum,segment) => sum+segment.minutes,0)};
+  });
+  return {...plan,legs,minutes:legs.reduce((sum,leg) => sum+leg.travelMinutes+1,0)};
+}
+
+function segmentMotionProfile(length,speedLimit,startSpeed,endSpeed) {
+  const accelerateToLimit = Math.max(0,(speedLimit**2-startSpeed**2)/(2*trainAcceleration));
+  const brakeFromLimit = Math.max(0,(speedLimit**2-endSpeed**2)/(2*trainAcceleration));
+  const peakSpeed = accelerateToLimit+brakeFromLimit <= length
+    ? speedLimit
+    : Math.min(speedLimit,Math.sqrt(Math.max(0,(2*trainAcceleration*length+startSpeed**2+endSpeed**2)/2)));
+  const accelerationDistance = Math.max(0,(peakSpeed**2-startSpeed**2)/(2*trainAcceleration));
+  const brakingDistance = Math.max(0,(peakSpeed**2-endSpeed**2)/(2*trainAcceleration));
+  const cruiseDistance = Math.max(0,length-accelerationDistance-brakingDistance);
+  const phases = [];
+  if (peakSpeed > startSpeed) phases.push({
+    type:'accelerate',distance:accelerationDistance,startSpeed,acceleration:trainAcceleration,
+    durationSeconds:(peakSpeed-startSpeed)/trainAcceleration,
+  });
+  if (cruiseDistance > 0 && peakSpeed > 0) phases.push({
+    type:'cruise',distance:cruiseDistance,startSpeed:peakSpeed,acceleration:0,
+    durationSeconds:cruiseDistance/peakSpeed,
+  });
+  if (peakSpeed > endSpeed) phases.push({
+    type:'brake',distance:brakingDistance,startSpeed:peakSpeed,acceleration:-trainAcceleration,
+    durationSeconds:(peakSpeed-endSpeed)/trainAcceleration,
+  });
+  return {phases,durationSeconds:phases.reduce((sum,phase) => sum+phase.durationSeconds,0)};
+}
+
+function distanceAtMotionTime(profile,seconds) {
+  let remaining = Math.max(0,seconds);
+  let traveled = 0;
+  for (const phase of profile.phases) {
+    const elapsed = Math.min(remaining,phase.durationSeconds);
+    traveled += phase.startSpeed*elapsed+.5*phase.acceleration*elapsed**2;
+    remaining -= elapsed;
+    if (remaining <= 0) break;
+  }
+  return Math.min(profile.phases.reduce((sum,phase) => sum+phase.distance,0),traveled);
 }
 
 export function getActiveTrains(services, clock) {
@@ -120,7 +185,9 @@ function trainAtAge(route,plan,age,id) {
 function pointOnLeg(leg, minutes) {
   for (const segment of leg.segments) {
     if (minutes <= segment.minutes) {
-      let remaining = segment.minutes ? segment.length * minutes / segment.minutes : 0;
+      let remaining = segment.motionProfile
+        ? distanceAtMotionTime(segment.motionProfile,minutes*60)
+        : (segment.minutes ? segment.length * minutes / segment.minutes : 0);
       for (let index = 1; index < segment.points.length; index++) {
         const a = segment.points[index - 1];
         const b = segment.points[index];
