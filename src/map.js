@@ -350,7 +350,8 @@ function drawStationLabels(ctx,labels,routesByStation,occupied,width,height) {
 export function drawMap(canvas, camera, world, options = {}) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
-  const dpi = window.devicePixelRatio || 1;
+  const interacting = options.dragging || options.zooming;
+  const dpi = (window.devicePixelRatio || 1) * (interacting ? .75 : 1);
   const pixelsWide = Math.round(width*dpi);
   const pixelsHigh = Math.round(height*dpi);
   if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
@@ -440,7 +441,6 @@ export function drawMap(canvas, camera, world, options = {}) {
     const se = padding === margin ? southeast : projection.unproject({x:width+padding,y:height+padding});
     return west <= se.lon && east >= nw.lon && south <= nw.lat && north >= se.lat;
   }
-  const interacting = options.dragging || options.zooming;
   const spacing = interacting ? 0 : trackSpacing * localZoom;
   const drafts = options.drafts ?? [];
   const pending = options.preview ? [...drafts,options.preview] : drafts;
