@@ -72,8 +72,6 @@ export function compileServices(world) {
   return world.routes.flatMap(route => compileRouteServices(world,route));
 }
 
-const trainAcceleration = .65; // m/s², shared acceleration and service-braking rate
-
 function addAccelerationProfiles(plan) {
   const legs = plan.legs.map(leg => {
     const source = leg.segments;
@@ -82,16 +80,16 @@ function addAccelerationProfiles(plan) {
       boundaries[index] = Math.min(source[index-1].speed,source[index].speed)/3.6;
     }
     for (let index = 0; index < source.length; index++) {
-      const reachable = Math.sqrt(boundaries[index]**2+2*trainAcceleration*source[index].length);
+      const reachable = Math.sqrt(boundaries[index]**2+2*source[index].acceleration*source[index].length);
       boundaries[index+1] = Math.min(boundaries[index+1],reachable);
     }
     for (let index = source.length-1; index >= 0; index--) {
-      const reachable = Math.sqrt(boundaries[index+1]**2+2*trainAcceleration*source[index].length);
+      const reachable = Math.sqrt(boundaries[index+1]**2+2*source[index].braking*source[index].length);
       boundaries[index] = Math.min(boundaries[index],reachable);
     }
     const segments = source.map((segment,index) => {
       const motionProfile = segmentMotionProfile(segment.length,segment.speed/3.6,
-        boundaries[index],boundaries[index+1]);
+        boundaries[index],boundaries[index+1],segment.acceleration,segment.braking);
       return {...segment,motionProfile,minutes:motionProfile.durationSeconds/60};
     });
     return {...leg,segments,travelMinutes:segments.reduce((sum,segment) => sum+segment.minutes,0)};
@@ -99,27 +97,27 @@ function addAccelerationProfiles(plan) {
   return {...plan,legs,minutes:legs.reduce((sum,leg) => sum+leg.travelMinutes+1,0)};
 }
 
-function segmentMotionProfile(length,speedLimit,startSpeed,endSpeed) {
-  const accelerateToLimit = Math.max(0,(speedLimit**2-startSpeed**2)/(2*trainAcceleration));
-  const brakeFromLimit = Math.max(0,(speedLimit**2-endSpeed**2)/(2*trainAcceleration));
+function segmentMotionProfile(length,speedLimit,startSpeed,endSpeed,acceleration,braking) {
+  const accelerateToLimit = Math.max(0,(speedLimit**2-startSpeed**2)/(2*acceleration));
+  const brakeFromLimit = Math.max(0,(speedLimit**2-endSpeed**2)/(2*braking));
   const peakSpeed = accelerateToLimit+brakeFromLimit <= length
     ? speedLimit
-    : Math.min(speedLimit,Math.sqrt(Math.max(0,(2*trainAcceleration*length+startSpeed**2+endSpeed**2)/2)));
-  const accelerationDistance = Math.max(0,(peakSpeed**2-startSpeed**2)/(2*trainAcceleration));
-  const brakingDistance = Math.max(0,(peakSpeed**2-endSpeed**2)/(2*trainAcceleration));
+    : Math.min(speedLimit,Math.sqrt(Math.max(0,(2*acceleration*braking*length+braking*startSpeed**2+acceleration*endSpeed**2)/(acceleration+braking))));
+  const accelerationDistance = Math.max(0,(peakSpeed**2-startSpeed**2)/(2*acceleration));
+  const brakingDistance = Math.max(0,(peakSpeed**2-endSpeed**2)/(2*braking));
   const cruiseDistance = Math.max(0,length-accelerationDistance-brakingDistance);
   const phases = [];
   if (peakSpeed > startSpeed) phases.push({
-    type:'accelerate',distance:accelerationDistance,startSpeed,acceleration:trainAcceleration,
-    durationSeconds:(peakSpeed-startSpeed)/trainAcceleration,
+    type:'accelerate',distance:accelerationDistance,startSpeed,acceleration,
+    durationSeconds:(peakSpeed-startSpeed)/acceleration,
   });
   if (cruiseDistance > 0 && peakSpeed > 0) phases.push({
     type:'cruise',distance:cruiseDistance,startSpeed:peakSpeed,acceleration:0,
     durationSeconds:cruiseDistance/peakSpeed,
   });
   if (peakSpeed > endSpeed) phases.push({
-    type:'brake',distance:brakingDistance,startSpeed:peakSpeed,acceleration:-trainAcceleration,
-    durationSeconds:(peakSpeed-endSpeed)/trainAcceleration,
+    type:'brake',distance:brakingDistance,startSpeed:peakSpeed,acceleration:-braking,
+    durationSeconds:(peakSpeed-endSpeed)/braking,
   });
   return {phases,durationSeconds:phases.reduce((sum,phase) => sum+phase.durationSeconds,0)};
 }

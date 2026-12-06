@@ -39,8 +39,13 @@ const averageSpeed = Object.freeze({
   commuter:mph(29.9),intercity:mph(66.4),regional:mph(59),heavyRail:mph(18),lightRail:mph(15.6),
   streetcar:mph(6.8),narrowGauge:mph(13),highSpeed:235,maglev:225,
 });
-const trainset = (id,name,speed,types,power,carLength,minCars,price) =>
-  ({id,name,speed,track:'standard',types,power,carLength,minCars,price});
+// Representative starting acceleration in m/s², based on published examples:
+// DMU 0.38, regional FLIRT 0.77, electric FLIRT 1.2, hybrid FLIRT 0.91,
+// ETR1000 0.7, Athens Metro 1.0, Siemens S70 1.34; narrow gauge 0.1.
+const acceleration = Object.freeze({diesel:.38,regional:.77,commuter:1.2,hybridDiesel:.91,
+  metro:1,highSpeed:.7,maglev:.9,street:1.34,narrow:.1});
+const trainset = (id,name,speed,types,power,carLength,minCars,price,rate) =>
+  ({id,name,speed,acceleration:rate,braking:rate,track:'standard',types,power,carLength,minCars,price});
 
 export const cities = [
   ['Washington, D.C.', -77.0369, 38.9072],
@@ -56,27 +61,27 @@ export const cities = [
 export const maximumCatalogCars = 16;
 
 export const catalog = [
-  { id: 'diesel', name: 'Regional diesel', track: 'standard', power: null, carLength: 25, minCars: 2, speed: averageSpeed.commuter, price: 1800000 },
-  { id: 'electric', name: 'Intercity electric', track: 'standard', types: intercity, power: 'overhead', carLength: 26, minCars: 4, speed: averageSpeed.intercity, price: 2500000 },
-  { id: 'metro', name: 'Metro electric', track: 'standard', power: 'third rail', carLength: 19, minCars: 4, speed: averageSpeed.heavyRail, price: 1200000 },
-  { id: 'narrow', name: 'Narrow-gauge diesel', track: 'narrow', power: null, carLength: 17, minCars: 2, speed: averageSpeed.narrowGauge, price: 900000 },
-  trainset('maglev','Maglev',averageSpeed.maglev,['maglev'],null,26,4,4800000),
-  trainset('high-speed','High-Speed',averageSpeed.highSpeed,['high-speed'],'high-voltage',26,4,3600000),
-  trainset('regional-third-rail','Intercity Regional · Third Rail',averageSpeed.regional,intercity,'third rail',25,2,2200000),
-  trainset('regional-pantograph','Intercity Regional · Pantograph',averageSpeed.regional,intercity,'high-voltage',25,2,2200000),
-  trainset('regional-diesel','Intercity Regional · Diesel',averageSpeed.regional,intercity,null,25,2,2000000),
-  trainset('heavy-metro','Heavy Metro',averageSpeed.heavyRail,conventional,'third rail',20,4,1300000),
-  trainset('light-metro','Light Metro',averageSpeed.heavyRail,conventional,'low-voltage',17,2,1100000),
-  trainset('streetcar','Streetcar',averageSpeed.streetcar,['street-running','standard'],'low-voltage',16,1,850000),
-  trainset('light-rail','Light Rail',averageSpeed.lightRail,['standard','street-running'],'low-voltage',20,1,1050000),
+  { id: 'diesel', name: 'Regional diesel', track: 'standard', power: null, carLength: 25, minCars: 2, speed: averageSpeed.commuter, acceleration:acceleration.diesel, braking:acceleration.diesel, price: 1800000 },
+  { id: 'electric', name: 'Intercity electric', track: 'standard', types: intercity, power: 'overhead', carLength: 26, minCars: 4, speed: averageSpeed.intercity, acceleration:acceleration.regional, braking:acceleration.regional, price: 2500000 },
+  { id: 'metro', name: 'Metro electric', track: 'standard', power: 'third rail', carLength: 19, minCars: 4, speed: averageSpeed.heavyRail, acceleration:acceleration.metro, braking:acceleration.metro, price: 1200000 },
+  { id: 'narrow', name: 'Narrow-gauge diesel', track: 'narrow', power: null, carLength: 17, minCars: 2, speed: averageSpeed.narrowGauge, acceleration:acceleration.narrow, braking:acceleration.narrow, price: 900000 },
+  trainset('maglev','Maglev',averageSpeed.maglev,['maglev'],null,26,4,4800000,acceleration.maglev),
+  trainset('high-speed','High-Speed',averageSpeed.highSpeed,['high-speed'],'high-voltage',26,4,3600000,acceleration.highSpeed),
+  trainset('regional-third-rail','Intercity Regional · Third Rail',averageSpeed.regional,intercity,'third rail',25,2,2200000,acceleration.regional),
+  trainset('regional-pantograph','Intercity Regional · Pantograph',averageSpeed.regional,intercity,'high-voltage',25,2,2200000,acceleration.regional),
+  trainset('regional-diesel','Intercity Regional · Diesel',averageSpeed.regional,intercity,null,25,2,2000000,acceleration.diesel),
+  trainset('heavy-metro','Heavy Metro',averageSpeed.heavyRail,conventional,'third rail',20,4,1300000,acceleration.metro),
+  trainset('light-metro','Light Metro',averageSpeed.heavyRail,conventional,'low-voltage',17,2,1100000,acceleration.metro),
+  trainset('streetcar','Streetcar',averageSpeed.streetcar,['street-running','standard'],'low-voltage',16,1,850000,acceleration.street),
+  trainset('light-rail','Light Rail',averageSpeed.lightRail,['standard','street-running'],'low-voltage',20,1,1050000,acceleration.street),
 ];
 
 export const customEngines = {
-  'diesel-commuter': {name:'Diesel Commuter',speed:averageSpeed.commuter,types:conventional,length:21,price:3000000},
-  'hybrid-commuter': {name:'Hybrid Commuter',speed:averageSpeed.commuter,dieselSpeed:averageSpeed.commuter,power:'high-voltage',types:conventional,length:21,price:4400000},
-  'electric-commuter': {name:'Electric Commuter',speed:averageSpeed.commuter,power:'high-voltage',types:conventional,length:20,price:3800000},
-  'hybrid-intercity': {name:'Hybrid Intercity',speed:averageSpeed.intercity,dieselSpeed:averageSpeed.regional,power:'high-voltage',types:intercity,length:23,price:6200000},
-  'electric-intercity': {name:'Electric Intercity',speed:averageSpeed.intercity,power:'high-voltage',types:intercity,length:22,price:5500000},
+  'diesel-commuter': {name:'Diesel Commuter',speed:averageSpeed.commuter,acceleration:acceleration.diesel,braking:acceleration.diesel,types:conventional,length:21,price:3000000},
+  'hybrid-commuter': {name:'Hybrid Commuter',speed:averageSpeed.commuter,dieselSpeed:averageSpeed.commuter,acceleration:acceleration.commuter,dieselAcceleration:acceleration.hybridDiesel,braking:acceleration.commuter,dieselBraking:acceleration.hybridDiesel,power:'high-voltage',types:conventional,length:21,price:4400000},
+  'electric-commuter': {name:'Electric Commuter',speed:averageSpeed.commuter,acceleration:acceleration.commuter,braking:acceleration.commuter,power:'high-voltage',types:conventional,length:20,price:3800000},
+  'hybrid-intercity': {name:'Hybrid Intercity',speed:averageSpeed.intercity,dieselSpeed:averageSpeed.regional,acceleration:acceleration.regional,dieselAcceleration:acceleration.hybridDiesel,braking:acceleration.regional,dieselBraking:acceleration.hybridDiesel,power:'high-voltage',types:intercity,length:23,price:6200000},
+  'electric-intercity': {name:'Electric Intercity',speed:averageSpeed.intercity,acceleration:acceleration.regional,braking:acceleration.regional,power:'high-voltage',types:intercity,length:22,price:5500000},
 };
 
 export const customCars = {
@@ -590,13 +595,17 @@ export function routePlan(world, route, service, periodId) {
     if (!plan) throw new Error(`No compatible track connects ${stations[index].name} to ${stations[(index + 1) % stations.length].name}.`);
     const segments = plan.segments.map(segment => {
       const item = infrastructure.get(segment.itemId);
-      let speed = model.dieselSpeed && normalizedPower(item.power) !== normalizedPower(model.power)
-        ? model.dieselSpeed : model.speed;
+      const dieselMode = normalizedPower(item.power) !== normalizedPower(model.power);
+      let speed = model.dieselSpeed && dieselMode ? model.dieselSpeed : model.speed;
+      const trainAcceleration = model.dieselAcceleration && dieselMode
+        ? model.dieselAcceleration : model.acceleration ?? .65;
+      const trainBraking = model.dieselBraking && dieselMode
+        ? model.dieselBraking : model.braking ?? trainAcceleration;
       if (item.trackType === 'street-running') speed = Math.min(speed,mph(30))*streetSpeedFactor;
       if (segment.platformAdjacent && item.id !== sequence[index] && item.id !== stop) {
         speed = Math.min(speed,stationPassSpeed(item));
       }
-      return {...segment,speed,minutes:segment.length * 0.06 / speed};
+      return {...segment,speed,acceleration:trainAcceleration,braking:trainBraking,minutes:segment.length * 0.06 / speed};
     });
     return {...plan,segments,travelMinutes:segments.reduce((sum,segment) => sum + segment.minutes,0)};
   });

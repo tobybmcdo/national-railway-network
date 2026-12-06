@@ -26,6 +26,24 @@ test('catalog and custom engine speeds use representative real-world averages', 
   assert.equal(customEngines['electric-intercity'].speed,mph(66.4));
 });
 
+test('each train model carries its representative acceleration and hybrid mode rates', () => {
+  const expected = {
+    diesel:.38,electric:.77,metro:1,narrow:.1,maglev:.9,'high-speed':.7,
+    'regional-third-rail':.77,'regional-pantograph':.77,'regional-diesel':.38,
+    'heavy-metro':1,'light-metro':1,streetcar:1.34,'light-rail':1.34,
+  };
+  for (const [id,rate] of Object.entries(expected)) {
+    const model = catalog.find(item => item.id === id);
+    assert.equal(model?.acceleration,rate,id);
+    assert.equal(model?.braking,rate,id);
+  }
+  assert.equal(customEngines['diesel-commuter'].acceleration,.38);
+  assert.equal(customEngines['hybrid-commuter'].acceleration,1.2);
+  assert.equal(customEngines['hybrid-commuter'].dieselAcceleration,.91);
+  assert.equal(customEngines['hybrid-intercity'].acceleration,.77);
+  assert.equal(customEngines['hybrid-intercity'].dieselAcceleration,.91);
+});
+
 test('custom station length stays fixed as it pivots and large stations build straight', async () => {
   const {offsetPoint,trackCurvePercent,trackSectionGeometry} = await import('../src/geometry.js');
   const world = newWorld(cities[0]);
@@ -544,6 +562,9 @@ test('trains accelerate after departure and brake before arrival', () => {
     services:{night:{unitId:unit.id,interval:15}}});
   const [service] = compileServices(world);
   const leg = service.plan.legs[0];
+  assert.ok(leg.segments.every(segment => segment.acceleration === .38));
+  assert.ok(leg.segments.some(segment => segment.motionProfile.phases
+    .some(phase => phase.type === 'accelerate' && phase.acceleration === .38)));
   assert.ok(leg.segments.some(segment => segment.motionProfile.phases.some(phase => phase.type === 'cruise')));
   const origin = leg.segments[0].points[0];
   const destination = leg.segments.at(-1).points.at(-1);
