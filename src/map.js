@@ -440,14 +440,15 @@ export function drawMap(canvas, camera, world, options = {}) {
     const se = padding === margin ? southeast : projection.unproject({x:width+padding,y:height+padding});
     return west <= se.lon && east >= nw.lon && south <= nw.lat && north >= se.lat;
   }
-  const spacing = trackSpacing * localZoom;
+  const interacting = options.dragging || options.zooming;
+  const spacing = interacting ? 0 : trackSpacing * localZoom;
   const drafts = options.drafts ?? [];
   const pending = options.preview ? [...drafts,options.preview] : drafts;
   const tracks = tracksWithStationApproaches([
     ...(layers.tracks === false ? [] : world.tracks),...pending.filter(item => item.kind === 'track'),
   ],pending);
   const trackWeight = 1.5;
-  const backingWeight = Math.max(5,(trackSpacing + 1.5)*localZoom + trackWeight);
+  const backingWeight = Math.max(5,((interacting ? 0 : trackSpacing) + 1.5)*localZoom + trackWeight);
   const elevatedTrackEdgeWidth = .75+1.25*Math.min(localZoom,1);
   const tunnelDashScale = .35+.65*Math.max(0,Math.min(1,(localZoom-.05)/.45));
   const tunnelDash = [5*tunnelDashScale,4*tunnelDashScale];
@@ -661,7 +662,7 @@ export function drawMap(canvas, camera, world, options = {}) {
   for (const item of world.stations) stationFootprint(item,false);
   for (const item of pending) if (item.kind === 'station') stationFootprint(item,true);
   stationLabels.sort((a,b) => b.opacity-a.opacity);
-  if (localZoom >= .24 && mapLayerEnabled(layers,'trackLabels')) {
+  if (!interacting && localZoom >= .24 && mapLayerEnabled(layers,'trackLabels')) {
     const visible = [...tracks,...world.stations.filter(() => layers.stationFootprints !== false),
       ...pending.filter(item => item.kind === 'station')].filter(item => pathVisible(item.points));
     const joints = new Map();
@@ -793,7 +794,7 @@ export function drawMap(canvas, camera, world, options = {}) {
       mark(point,4,color);
     }
   }
-  if (stationLabels.length) {
+  if (!interacting && stationLabels.length) {
     const routesByStation = new Map();
     for (const route of world.routes ?? []) {
       const stops = new Set(route.stops);
