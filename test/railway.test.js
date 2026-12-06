@@ -2,9 +2,29 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cities, newWorld, buildProject, buyCustomTrain, buyTrain, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
+import { cities, newWorld, buildProject, buyCustomTrain, buyTrain, catalog, customEngines, endpoint, findRailPath, pathLength, routePlan, stationPlatformSlots } from '../src/railway.js';
 import { compileServices, demandServicesFor, getActiveTrains, validateRoute } from '../src/simulation.js';
 import { createSaveStore } from '../src/saves.js';
+
+test('catalog and custom engine speeds use representative real-world averages', () => {
+  const mph = speed => speed * 1.609344;
+  const expectedCatalog = {
+    diesel:mph(29.9),electric:mph(66.4),metro:mph(18),narrow:mph(13),
+    maglev:225,'high-speed':235,'regional-third-rail':mph(59),
+    'regional-pantograph':mph(59),'regional-diesel':mph(59),
+    'heavy-metro':mph(18),'light-metro':mph(18),streetcar:mph(6.8),'light-rail':mph(15.6),
+  };
+  for (const [id,speed] of Object.entries(expectedCatalog)) {
+    assert.equal(catalog.find(model => model.id === id)?.speed,speed,id);
+  }
+  assert.equal(customEngines['diesel-commuter'].speed,mph(29.9));
+  assert.equal(customEngines['hybrid-commuter'].speed,mph(29.9));
+  assert.equal(customEngines['hybrid-commuter'].dieselSpeed,mph(29.9));
+  assert.equal(customEngines['electric-commuter'].speed,mph(29.9));
+  assert.equal(customEngines['hybrid-intercity'].speed,mph(66.4));
+  assert.equal(customEngines['hybrid-intercity'].dieselSpeed,mph(59));
+  assert.equal(customEngines['electric-intercity'].speed,mph(66.4));
+});
 
 test('custom station length stays fixed as it pivots and large stations build straight', async () => {
   const {offsetPoint,trackCurvePercent,trackSectionGeometry} = await import('../src/geometry.js');
@@ -458,7 +478,8 @@ test('through trains slow on platform tracks according to type and keep full spe
       const passing = legs[0].segments.filter(segment => segment.itemId === middle.id);
       assert.equal(passing.length,2);
       assert.ok(passing.every(segment => segment.platformAdjacent === (lane === 0)));
-      assert.ok(passing.every(segment => segment.speed === (lane === 0 ? limit*1.609344 : model.speed)));
+      assert.ok(passing.every(segment => segment.speed === (lane === 0
+        ? Math.min(limit*1.609344,model.speed) : model.speed)));
     }
   }
 });
@@ -477,7 +498,7 @@ test('guideway lane limits and train compatibility are enforced', () => {
   assert.equal(findRailPath(world,a.id,b.id,diesel),null);
 });
 
-test('a saved custom consist uses different speeds on electrified and non-electrified segments', () => {
+test('a saved custom consist uses its commuter average on electrified and non-electrified segments', () => {
   const {world,a,b} = fixture();
   a.power = 'high-voltage';
   b.power = 'overhead';
@@ -491,7 +512,7 @@ test('a saved custom consist uses different speeds on electrified and non-electr
   const {model,legs:[leg]} = routePlan(saved,route,service);
   assert.equal(model.length,72);
   assert.deepEqual(leg.segments.map(segment =>
-    Math.round(segment.length * 0.06 / segment.minutes / 1.609344)),[125,85,125]);
+    Math.round(segment.length * 0.06 / segment.minutes / 1.609344)),[30,30,30]);
   saved.stations[0].length = 71;
   assert.throws(() => routePlan(saved,route,service),/platform long enough/);
 });

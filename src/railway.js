@@ -31,8 +31,16 @@ export const stationLayouts = {
 const mph = value => value * 1.609344;
 const conventional = ['standard'];
 const intercity = ['standard','high-speed'];
+// Representative service averages, stored in km/h. Urban and commuter values use
+// FTA 2025 revenue speeds; intercity/regional use Acela/Regional schedule averages;
+// narrow gauge uses the Durango & Silverton scheduled trip; high-speed and maglev
+// use representative Tokyo–Shin-Osaka and Shanghai route averages.
+const averageSpeed = Object.freeze({
+  commuter:mph(29.9),intercity:mph(66.4),regional:mph(59),heavyRail:mph(18),lightRail:mph(15.6),
+  streetcar:mph(6.8),narrowGauge:mph(13),highSpeed:235,maglev:225,
+});
 const trainset = (id,name,speed,types,power,carLength,minCars,price) =>
-  ({id,name,speed:mph(speed),track:'standard',types,power,carLength,minCars,price});
+  ({id,name,speed,track:'standard',types,power,carLength,minCars,price});
 
 export const cities = [
   ['Washington, D.C.', -77.0369, 38.9072],
@@ -48,27 +56,27 @@ export const cities = [
 export const maximumCatalogCars = 16;
 
 export const catalog = [
-  { id: 'diesel', name: 'Regional diesel', track: 'standard', power: null, carLength: 25, minCars: 2, speed: 150, price: 1800000 },
-  { id: 'electric', name: 'Intercity electric', track: 'standard', types: intercity, power: 'overhead', carLength: 26, minCars: 4, speed: 220, price: 2500000 },
-  { id: 'metro', name: 'Metro electric', track: 'standard', power: 'third rail', carLength: 19, minCars: 4, speed: 90, price: 1200000 },
-  { id: 'narrow', name: 'Narrow-gauge diesel', track: 'narrow', power: null, carLength: 17, minCars: 2, speed: 95, price: 900000 },
-  trainset('maglev','Maglev',350,['maglev'],null,26,4,4800000),
-  trainset('high-speed','High-Speed',250,['high-speed'],'high-voltage',26,4,3600000),
-  trainset('regional-third-rail','Intercity Regional · Third Rail',175,intercity,'third rail',25,2,2200000),
-  trainset('regional-pantograph','Intercity Regional · Pantograph',175,intercity,'high-voltage',25,2,2200000),
-  trainset('regional-diesel','Intercity Regional · Diesel',175,intercity,null,25,2,2000000),
-  trainset('heavy-metro','Heavy Metro',70,conventional,'third rail',20,4,1300000),
-  trainset('light-metro','Light Metro',60,conventional,'low-voltage',17,2,1100000),
-  trainset('streetcar','Streetcar',30,['street-running','standard'],'low-voltage',16,1,850000),
-  trainset('light-rail','Light Rail',60,['standard','street-running'],'low-voltage',20,1,1050000),
+  { id: 'diesel', name: 'Regional diesel', track: 'standard', power: null, carLength: 25, minCars: 2, speed: averageSpeed.commuter, price: 1800000 },
+  { id: 'electric', name: 'Intercity electric', track: 'standard', types: intercity, power: 'overhead', carLength: 26, minCars: 4, speed: averageSpeed.intercity, price: 2500000 },
+  { id: 'metro', name: 'Metro electric', track: 'standard', power: 'third rail', carLength: 19, minCars: 4, speed: averageSpeed.heavyRail, price: 1200000 },
+  { id: 'narrow', name: 'Narrow-gauge diesel', track: 'narrow', power: null, carLength: 17, minCars: 2, speed: averageSpeed.narrowGauge, price: 900000 },
+  trainset('maglev','Maglev',averageSpeed.maglev,['maglev'],null,26,4,4800000),
+  trainset('high-speed','High-Speed',averageSpeed.highSpeed,['high-speed'],'high-voltage',26,4,3600000),
+  trainset('regional-third-rail','Intercity Regional · Third Rail',averageSpeed.regional,intercity,'third rail',25,2,2200000),
+  trainset('regional-pantograph','Intercity Regional · Pantograph',averageSpeed.regional,intercity,'high-voltage',25,2,2200000),
+  trainset('regional-diesel','Intercity Regional · Diesel',averageSpeed.regional,intercity,null,25,2,2000000),
+  trainset('heavy-metro','Heavy Metro',averageSpeed.heavyRail,conventional,'third rail',20,4,1300000),
+  trainset('light-metro','Light Metro',averageSpeed.heavyRail,conventional,'low-voltage',17,2,1100000),
+  trainset('streetcar','Streetcar',averageSpeed.streetcar,['street-running','standard'],'low-voltage',16,1,850000),
+  trainset('light-rail','Light Rail',averageSpeed.lightRail,['standard','street-running'],'low-voltage',20,1,1050000),
 ];
 
 export const customEngines = {
-  'diesel-commuter': {name:'Diesel Commuter',speed:mph(85),types:conventional,length:21,price:3000000},
-  'hybrid-commuter': {name:'Hybrid Commuter',speed:mph(125),dieselSpeed:mph(85),power:'high-voltage',types:conventional,length:21,price:4400000},
-  'electric-commuter': {name:'Electric Commuter',speed:mph(125),power:'high-voltage',types:conventional,length:20,price:3800000},
-  'hybrid-intercity': {name:'Hybrid Intercity',speed:mph(175),dieselSpeed:mph(125),power:'high-voltage',types:intercity,length:23,price:6200000},
-  'electric-intercity': {name:'Electric Intercity',speed:mph(175),power:'high-voltage',types:intercity,length:22,price:5500000},
+  'diesel-commuter': {name:'Diesel Commuter',speed:averageSpeed.commuter,types:conventional,length:21,price:3000000},
+  'hybrid-commuter': {name:'Hybrid Commuter',speed:averageSpeed.commuter,dieselSpeed:averageSpeed.commuter,power:'high-voltage',types:conventional,length:21,price:4400000},
+  'electric-commuter': {name:'Electric Commuter',speed:averageSpeed.commuter,power:'high-voltage',types:conventional,length:20,price:3800000},
+  'hybrid-intercity': {name:'Hybrid Intercity',speed:averageSpeed.intercity,dieselSpeed:averageSpeed.regional,power:'high-voltage',types:intercity,length:23,price:6200000},
+  'electric-intercity': {name:'Electric Intercity',speed:averageSpeed.intercity,power:'high-voltage',types:intercity,length:22,price:5500000},
 };
 
 export const customCars = {
@@ -575,7 +583,7 @@ export function routePlan(world, route, service, periodId) {
     }
   }
   const infrastructure = new Map([...world.tracks,...world.stations].map(item => [item.id,item]));
-  const streetSpeed = mph(({morning:15,day:25,evening:15})[periodId] ?? 30);
+  const streetSpeedFactor = ({morning:.5,day:25/30,evening:.5})[periodId] ?? 1;
   const sequence = route.loop ? [...stops, stops[0]] : stops;
   const legs = sequence.slice(1).map((stop, index) => {
     const plan = findRailPath(world, sequence[index], stop, unit);
@@ -584,7 +592,7 @@ export function routePlan(world, route, service, periodId) {
       const item = infrastructure.get(segment.itemId);
       let speed = model.dieselSpeed && normalizedPower(item.power) !== normalizedPower(model.power)
         ? model.dieselSpeed : model.speed;
-      if (item.trackType === 'street-running') speed = Math.min(speed,streetSpeed);
+      if (item.trackType === 'street-running') speed = Math.min(speed,mph(30))*streetSpeedFactor;
       if (segment.platformAdjacent && item.id !== sequence[index] && item.id !== stop) {
         speed = Math.min(speed,stationPassSpeed(item));
       }
