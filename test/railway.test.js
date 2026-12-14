@@ -585,6 +585,28 @@ test('an unaffordable project keeps the draft and places no infrastructure', () 
   assert.equal(world.stations.length + world.tracks.length, 0);
 });
 
+test('route plans use the selected platform on both legs of an intermediate stop', () => {
+  const world = newWorld(cities[0]);
+  const point = x => ({lat:world.city.lat,lon:world.city.lon+x});
+  const rail = {track:'standard',trackType:'standard',power:'none',elevation:'surface',lanes:2};
+  const station = (id,from,to) => ({...rail,id,name:id,kind:'station',points:[point(from),point(to)],
+    length:400,platforms:2,platformSlots:[0,2]});
+  world.stations = [station('west',0,.004),station('middle',.008,.012),station('east',.016,.020)];
+  world.tracks = [
+    {...rail,id:'west-track',kind:'track',points:[point(.004),point(.008)]},
+    {...rail,id:'east-track',kind:'track',points:[point(.012),point(.016)]},
+  ];
+  const unit = buyTrain(world,'diesel',4);
+  const service = {unitId:unit.id,interval:10};
+  const route = {stops:['west','middle','east'],stopPlatforms:{middle:1}};
+  const {legs} = routePlan(world,route,service);
+  assert.equal(legs[0].segments.at(-1).lane,1);
+  assert.equal(legs[1].segments[0].lane,1);
+  const opposite = routePlan(world,{...route,stopPlatforms:{middle:2}},service);
+  assert.equal(opposite.legs[0].segments.at(-1).lane,0);
+  assert.throws(() => routePlan(world,{...route,stopPlatforms:{west:2,middle:1}},service),/middle \(platform 1\)/);
+});
+
 test('routes enforce connectivity, electrification, length, and terminus platforms', () => {
   const { world, a, b } = fixture();
   buildProject(world, 'starter');

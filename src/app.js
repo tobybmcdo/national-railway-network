@@ -8,7 +8,7 @@ import {
 import { formatLength, formatSpeed, mapScaleBars } from './units.js';
 import { legacyCoordinateName, stationAreaName, unnamedStation } from './station-names.js';
 import { allStations, nearbyStationGroup, stationGroups } from './station-groups.js';
-import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverOnTrack, distance, elevationAt, elevationNames, elevationProfile, elevationType, mercator, geographic, maximumGrade, parallelTrackPaths, sliceTrackPath, stationLaneMapping, stationOnTrack, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches, validateElevationClearance } from './geometry.js';
+import { closestEndpoint, closestInfrastructure, closestTrackPosition, createProjection, crossoverOnTrack, elevationAt, elevationNames, elevationProfile, elevationType, mercator, geographic, maximumGrade, parallelTrackPaths, sliceTrackPath, stationLaneMapping, stationOnTrack, stationPlatformBlocks, trackCurvePercent, trackCurveSpeed, trackLaneMapping, trackSectionGeometry, tracksWithStationApproaches, validateElevationClearance } from './geometry.js';
 import { compileServices, demandLevels, demandServicesFor, getActiveTrains, maximumServiceTrains, periodIsActive, validateRoute } from './simulation.js';
 import { drawMap, drawRouteSymbol, elevatedTrackEdgeColor, layerOptions, railPowerStyles, stationPlatformStyles } from './map.js';
 import { clearMapTiles, landUseStyles } from './basemap.js';
@@ -773,7 +773,10 @@ function repaint(fromFrame = false,dynamicOnly = false) {
     routes:[...current.values()],
     trains,
   }));
-  if (routeMapEditor) drawRouteMapSelections(view);
+  if (routeMapEditor) {
+    drawRouteMapSelections(view);
+    positionRouteMapMarkers(view);
+  }
   const latitude = view.unproject({x:0,y:canvas.clientHeight-24}).lat;
   const bars = viewport.querySelector('.map-scale').children;
   mapScaleBars(camera.zoom/Math.cos(latitude*Math.PI/180)).forEach(({label,width},index) => {
@@ -787,7 +790,9 @@ function repaint(fromFrame = false,dynamicOnly = false) {
 function drawRouteMapSelections(view) {
   const leg = routeEditLeg();
   if (!leg) return;
-  const selections = routeTrackChoice(routeMapEditor.state.draft,leg.from,leg.to)?.segments ?? [];
+  const saved = routeTrackChoice(routeMapEditor.state.draft,leg.from,leg.to)?.segments ?? [];
+  const preview = routeMapEditor.menu.hidden ? null : routeMapEditor.branchPreview;
+  const selections = preview ? [...saved,preview] : saved;
   if (!selections.length) return;
   const context = canvas.getContext('2d');
   const scaleX = canvas.width/canvas.clientWidth, scaleY = canvas.height/canvas.clientHeight;
@@ -796,9 +801,9 @@ function drawRouteMapSelections(view) {
   context.lineWidth = 5;
   context.lineCap = 'round';
   context.lineJoin = 'round';
-  context.strokeStyle = '#9ee2c7';
   context.fillStyle = '#182825';
   for (const selection of selections) {
+    context.strokeStyle = selection === preview ? '#f6dc8a' : '#9ee2c7';
     const track = world.tracks.find(item => item.id === selection.itemId);
     const path = track && parallelTrackPaths(track)[selection.lane ?? 0];
     if (!path) continue;
@@ -903,12 +908,14 @@ function bindMap() {
     queueRepaint();
   }
   function panTo(point) {
+    if (routeMapEditor) routeMapEditor.menu.hidden = true;
     camera.center = geographic({x:down.center.x-(point.x-down.x)/camera.zoom,
       y:down.center.y+(point.y-down.y)/camera.zoom});
     queueRepaint();
   }
   canvas.addEventListener('wheel',event => {
     event.preventDefault();
+    if (routeMapEditor) routeMapEditor.menu.hidden = true;
     const point = mouse(event);
     const delta = event.deltaY*(event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1);
     queueZoom(Math.exp(-delta*.0015),point,down ? null : () => updatePreview(point));
@@ -971,7 +978,6 @@ function bindMap() {
   canvas.addEventListener('contextmenu',event => {
     if (!routeMapEditor) return;
     event.preventDefault();
-    showRouteBranchMenu(event,mapPosition(mouse(event)));
   });
   canvas.addEventListener('dblclick',event => {
     if (event.button !== 0 || (placement && placement.kind !== 'delete') ||
@@ -2512,6 +2518,7 @@ function routeView(state, render) {
   }
   if (tab === 'Stops') {
     const platform = (stationId,key,label) => {
+      if (draft[key] == null || draft.stopPlatforms?.[stationId] != null) return null;
       const station = world.stations.find(item => item.id === stationId);
       const control = integer(draft[key],1,station?.platforms ?? 0,{required:null,placeholder:'Any'});
       control.addEventListener('input',() => { draft[key] = control.value ? control.valueAsNumber : null; });
@@ -2535,15 +2542,19 @@ function routeView(state, render) {
       draft.trackChoices = choices.filter(choice => choice !== selectedChoices);
       render();
     },{disabled:!selectedChoices?.segments?.length});
+    const legacyPlatforms = !draft.loop && draft.stops.length ? [
+      platform(draft.stops[0],'firstPlatform','First terminus'),
+      platform(draft.stops.at(-1),'lastPlatform','Last terminus'),
+    ].filter(Boolean) : [];
     return [...heading,
-      div('row route-map-actions',action('Edit on map',() => startRouteMapEdit(state,render),{primary:true}),
-        small('Add stops and guide the route through track from the map.')),
+      div('route-stop-plan',
+        div('row route-map-actions',element('strong',{},`Scheduled stops (${draft.stops.length})`),
+          action('Edit on map',() => startRouteMapEdit(state,render),{primary:true})),
+        ...stopEditor(draft.stops,render,draft)),
       div('route-path-editor',field('Path between stops',legPicker),
         selectedChoices?.segments?.length ? pathNodes : small('No track choices yet. The game will find a connected path.'),clearChoices),
-      ...stopEditor(draft.stops,render),
       toggle('Loop route',draft.loop,value => { draft.loop = value; render(); }),
-      !draft.loop && draft.stops.length ? div('fields',platform(draft.stops[0],'firstPlatform','First terminus'),
-        platform(draft.stops.at(-1),'lastPlatform','Last terminus')) : null,finish];
+      legacyPlatforms.length ? div('fields',...legacyPlatforms) : null,finish];
   }
   return [...heading,...routeServiceView(state,draft,render),finish];
 }
@@ -2678,7 +2689,8 @@ function routeServiceView(state,draft,render) {
   stopOptions.addEventListener('toggle',() => { if (stopOptions.isConnected) state.serviceStopsOpen = stopOptions.open; });
   return [field('Train type',train),div('row',buyTrains),table,stopOptions];
 }
-function stopEditor(stops, render) {
+function stopEditor(stops, render, route) {
+  const showItinerary = !!route;
   const remaining = world.stations.filter(station => !stops.includes(station.id));
   const groups = stationGroups(world);
   function stopLabel(station) {
@@ -2691,14 +2703,36 @@ function stopEditor(stops, render) {
     [stops[index],stops[index+delta]] = [stops[index+delta],stops[index]];
     render();
   }
-  return [
-    ...stops.map((stationId,index) => {
+  const rows = stops.map((stationId,index) => {
       const station = world.stations.find(item => item.id === stationId);
-      return div('entry',`${index+1}. ${station ? stopLabel(station) : 'Missing station'}`,div('row',
-        action('Up',() => move(index,-1),{disabled:index === 0}),
-        action('Down',() => move(index,1),{disabled:index === stops.length-1}),
-        action('Remove',() => { stops.splice(index,1); render(); })));
-    }),
+      const label = station ? stopLabel(station) : 'Missing station';
+      const controls = div('row',
+        action(showItinerary ? '↑' : 'Up',() => move(index,-1),{disabled:index === 0,label:showItinerary ? `Move ${label} up` : null}),
+        action(showItinerary ? '↓' : 'Down',() => move(index,1),{disabled:index === stops.length-1,label:showItinerary ? `Move ${label} down` : null}),
+        action(showItinerary ? '×' : 'Remove',() => {
+          stops.splice(index,1);
+          if (route?.stopPlatforms) delete route.stopPlatforms[stationId];
+          render();
+        },{label:showItinerary ? `Remove ${label}` : null}));
+      if (!showItinerary) return div('entry',`${index+1}. ${label}`,controls);
+      const platform = station?.platforms ? select([['','Any platform'],
+        ...Array.from({length:station.platforms},(_,index) => [String(index+1),`Platform ${index+1}`])],
+      String(route.stopPlatforms?.[stationId] ?? '')) : null;
+      if (platform) {
+        platform.setAttribute('aria-label',`Platform at ${label}`);
+        platform.addEventListener('change',() => {
+          route.stopPlatforms ??= {};
+          if (platform.value) route.stopPlatforms[stationId] = Number(platform.value);
+          else delete route.stopPlatforms[stationId];
+          render();
+        });
+      }
+      return element('li',{class:'route-stop'},element('span',{class:'route-stop-number','aria-hidden':'true'},index+1),
+        div('route-stop-details',element('strong',{},label),platform),controls);
+  });
+  return [
+    ...(showItinerary ? [rows.length ? element('ol',{class:'route-stop-list',role:'list'},...rows)
+      : small('Add stations in the order the train should visit them.')] : rows),
     div('row',field('Add stop',candidates),action('Add',() => {
       if (!candidates.value) throw new Error('Select a station.');
       stops.push(candidates.value);
@@ -2751,10 +2785,12 @@ function startRouteMapEdit(state,render) {
   routeMapEditor.menu.addEventListener('keydown',event => {
     if (event.key === 'Escape') {
       routeMapEditor.menu.hidden = true;
-      canvas.focus({preventScroll:true});
+      routeMapEditor.menu.trigger?.focus({preventScroll:true});
+      repaint();
     }
   });
   viewport.append(routeMapEditor.menu);
+  buildRouteMapMarkers(routeMapEditor);
   focusMapOnStops(state.draft.stops);
   repaint();
 }
@@ -2766,11 +2802,17 @@ function buildRouteMapEditorBar(editor) {
   const legPicker = select(legs.map((leg,index) => [String(index),`${stationLabel(leg.from)} → ${stationLabel(leg.to)}`]),String(editor.legIndex));
   legPicker.setAttribute('aria-label','Route section to edit');
   legPicker.disabled = legs.length === 0;
-  legPicker.addEventListener('change',() => { editor.legIndex = Number(legPicker.value); state.trackChoiceLeg = editor.legIndex; updateRouteMapEditorSummary(editor); repaint(); });
+  legPicker.addEventListener('change',() => {
+    editor.legIndex = Number(legPicker.value);
+    state.trackChoiceLeg = editor.legIndex;
+    editor.menu.hidden = true;
+    updateRouteMapEditorSummary(editor);
+    repaint();
+  });
   const leg = legs[editor.legIndex];
   const summary = element('span',{class:'route-map-editor-summary','aria-live':'polite'},routeMapEditorSummary(editor,leg));
   const bar = div('route-map-editor-bar',div('route-map-editor-copy',element('strong',{},`Editing ${state.draft.name?.trim() || 'route'}`),
-    small('Left-click a station to add a stop or track to select it. Right-click a junction to choose a branch.'),summary),
+    small('Use + beside a platform to set a stop or beside a junction to choose a branch. Click track to require that section.'),summary),
     legs.length ? field('Path section',legPicker) : small('Add at least two stops to select track sections.'),
     action('Done',finishRouteMapEdit,{primary:true}));
   viewport.append(bar);
@@ -2800,6 +2842,7 @@ function finishRouteMapEdit() {
   const {panel,state,render} = routeMapEditor;
   routeMapEditor.menu.remove();
   routeMapEditor.bar.remove();
+  routeMapEditor.markerLayer.remove();
   routeMapEditor = undefined;
   canvas.classList.remove('route-editing');
   panel.hidden = false;
@@ -2814,21 +2857,15 @@ function routeEditLeg() {
   return routeLegs(routeMapEditor.state.draft)[routeMapEditor.legIndex] ?? null;
 }
 function selectRouteMapItem(point) {
-  routeMapEditor.menu.hidden = true;
-  const radius = 14/camera.zoom;
-  const station = closestTrackPosition(point,world.stations,radius,false,true);
-  const track = closestTrackPosition(point,world.tracks,radius,false,true);
-  if (station && (!track || station.distance <= track.distance)) {
-    const stops = routeMapEditor.state.draft.stops;
-    if (stops.includes(station.track.id)) tell(`${station.track.name} is already a route stop.`);
-    else {
-      stops.push(station.track.id);
-      buildRouteMapEditorBar(routeMapEditor);
-      tell(`${station.track.name} added as a route stop.`);
-    }
+  if (!routeMapEditor.menu.hidden) {
+    routeMapEditor.menu.hidden = true;
     repaint();
     return;
   }
+  const radius = 14/camera.zoom;
+  const station = closestTrackPosition(point,world.stations,radius,false,true);
+  const track = closestTrackPosition(point,world.tracks,radius,false,true);
+  if (station && (!track || station.distance <= track.distance)) return;
   if (track) {
     const leg = routeEditLeg();
     if (!leg) {
@@ -2838,19 +2875,94 @@ function selectRouteMapItem(point) {
     saveRouteTrackChoice(routeMapEditor,leg.from,leg.to,{itemId:track.track.id,lane:track.lane});
     return;
   }
-  tell('Click a station or track near the rail line.');
 }
-function routeBranchOptions(point) {
-  const radius = 14/camera.zoom;
-  const infrastructure = [...world.tracks,...world.stations];
-  const candidates = [];
-  for (const item of infrastructure) for (const [lane,path] of parallelTrackPaths(item).entries()) {
-    for (const [atStart,endpointPoint] of [[true,path[0]],[false,path.at(-1)]]) {
-      if (distance(point,endpointPoint) > radius) continue;
-      const elevation = Math.round(elevationAt(item,atStart ? 0 : 1)*1e6);
-      const node = `${endpoint(endpointPoint)}${elevation ? `,${elevation}` : ''}`;
-      candidates.push({item,lane,node,point:endpointPoint});
+function buildRouteMapMarkers(editor) {
+  editor.markerLayer = div('route-map-markers');
+  editor.markers = [];
+  function addMarker(point,button,kind) {
+    const marker = div(`route-map-marker route-map-marker-${kind}`,button);
+    editor.markerLayer.append(marker);
+    editor.markers.push({point,marker});
+    return marker;
+  }
+  for (const station of world.stations) {
+    const route = editor.state.draft;
+    const platformSlots = stationPlatformSlots(station.lanes,station.platforms,station.platformSlots);
+    const blocks = stationPlatformBlocks({...station,platformSlots});
+    const stopLabel = element('span',{class:'route-map-stop-label',hidden:''});
+    addMarker(stationCenter(station),stopLabel,'stop-label');
+    const buttons = blocks.map((block,index) => {
+      const platform = index+1;
+      const label = `Stop at ${station.name}, platform ${platform}`;
+      const button = action('+',() => {
+        editor.menu.hidden = true;
+        if (!route.stops.includes(station.id)) {
+          route.stops.push(station.id);
+          buildRouteMapEditorBar(editor);
+        }
+        route.stopPlatforms ??= {};
+        route.stopPlatforms[station.id] = platform;
+        updatePlatformSelection();
+        repaint();
+        tell(`${station.name} · Platform ${platform}`);
+      },{label,title:label});
+      const half = block.length/2;
+      const left = stationCenter({points:block.slice(0,half)});
+      const right = stationCenter({points:block.slice(half)});
+      addMarker({lat:(left.lat+right.lat)/2,lon:(left.lon+right.lon)/2},button,'station');
+      return button;
+    });
+    function updatePlatformSelection() {
+      const index = route.stops.indexOf(station.id);
+      const platform = route.stopPlatforms?.[station.id];
+      stopLabel.hidden = index < 0;
+      stopLabel.textContent = `Stop ${index+1}: ${station.name}${platform == null ? '' : ` · Platform ${platform}`}`;
+      buttons.forEach((button,index) => button.setAttribute('aria-pressed',String(platform === index+1)));
     }
+    updatePlatformSelection();
+  }
+  for (const [index,options] of routeMapJunctions().entries()) {
+    const label = `Choose track at junction ${index+1}`;
+    const button = action('+',() => showRouteBranchMenu(button,options),{label,title:label});
+    addMarker(options[0].point,button,'junction');
+  }
+  viewport.append(editor.markerLayer);
+}
+function positionRouteMapMarkers(view) {
+  const {clientWidth:width,clientHeight:height} = canvas;
+  const occupied = new Set();
+  for (const {point,marker} of routeMapEditor.markers) {
+    const {x,y} = view.project(point);
+    const visible = x >= 0 && x <= width && y >= 0 && y <= height;
+    if (marker.hidden === visible) marker.hidden = !visible;
+    if (visible) {
+      const junction = marker.classList.contains('route-map-marker-junction');
+      const offsetY = junction ? 6 : -26;
+      let offsetX = x > width-32 ? -31 : 8;
+      const buttonY = Math.max(0,Math.min(height-18,y+offsetY));
+      if (marker.firstElementChild.tagName === 'BUTTON') {
+        const row = Math.floor((buttonY+11)/22);
+        const direction = x < width/2 ? 22 : -22;
+        while (occupied.has(`${Math.floor((x+offsetX+11)/22)}:${row}`) &&
+               x+offsetX+direction >= 0 && x+offsetX+direction <= width-22) offsetX += direction;
+        occupied.add(`${Math.floor((x+offsetX+11)/22)}:${row}`);
+      }
+      const transform = `translate(${Math.round(x+offsetX-8)}px,${Math.round(buttonY-offsetY)}px)`;
+      if (marker.style.transform !== transform) marker.style.transform = transform;
+    }
+  }
+}
+function routeMapJunctions() {
+  const nodes = new Map();
+  function addOption(item,lane,point,fraction) {
+    const elevation = Math.round(elevationAt(item,fraction)*1e6);
+    const node = `${endpoint(point)}${elevation ? `,${elevation}` : ''}`;
+    if (!nodes.has(node)) nodes.set(node,new Map());
+    nodes.get(node).set(`${item.id}:${lane}`,{item,lane,node,point});
+  }
+  for (const item of world.tracks) for (const [lane,path] of parallelTrackPaths(item).entries()) {
+    addOption(item,lane,path[0],0);
+    addOption(item,lane,path.at(-1),1);
   }
   for (const crossover of world.tracks.filter(item => item.crossover)) {
     const {itemId,firstLane,from,to} = crossover.crossover;
@@ -2859,47 +2971,44 @@ function routeBranchOptions(point) {
     const paths = parallelTrackPaths(source);
     for (const lane of [firstLane,firstLane+1]) for (const fraction of [from,to]) {
       const location = sliceTrackPath(paths[lane],fraction,fraction)[0];
-      if (distance(point,location) > radius) continue;
-      const elevation = Math.round(elevationAt(source,fraction)*1e6);
-      const node = `${endpoint(location)}${elevation ? `,${elevation}` : ''}`;
-      candidates.push({item:source,lane,node,point:location});
+      addOption(source,lane,location,fraction);
     }
   }
-  const nearest = candidates.sort((a,b) => distance(point,a.point)-distance(point,b.point))[0];
-  if (!nearest) return [];
-  const connected = candidates.filter(candidate => candidate.node === nearest.node);
-  const unique = new Map();
-  for (const candidate of connected) {
-    if (candidate.item.kind !== 'track') continue;
-    unique.set(`${candidate.item.id}:${candidate.lane}`,candidate);
-  }
-  return [...unique.values()];
+  return [...nodes.values()].filter(options => options.size >= 2).map(options => [...options.values()]);
 }
-function showRouteBranchMenu(event,point) {
-  const options = routeBranchOptions(point);
-  if (options.length < 2) {
-    tell('There are no alternate track connections at this point.');
+function showRouteBranchMenu(button,options) {
+  if (!routeEditLeg()) {
+    tell('Add two route stops first, then select a route section.');
     return;
   }
   const menu = routeMapEditor.menu;
+  menu.trigger = button;
   menu.setAttribute('aria-label','Choose a connected track');
   menu.setAttribute('role','group');
   menu.setAttribute('aria-live','polite');
-  const choices = options.map(option => action(`${routeTrackLabel(option.item.id)}${option.item.lanes > 1 ? ` · lane ${option.lane+1}` : ''}`,() => {
-    const leg = routeEditLeg();
-    if (!leg) {
-      tell('Add two route stops first, then select a route section.');
-      return;
+  const choices = options.map((option,index) => {
+    const selection = {itemId:option.item.id,lane:option.lane,node:option.node};
+    const choice = action(`${index+1}. ${routeTrackLabel(option.item.id)}${option.item.lanes > 1 ? ` · lane ${option.lane+1}` : ''}`,() => {
+      const leg = routeEditLeg();
+      menu.hidden = true;
+      if (leg) saveRouteTrackChoice(routeMapEditor,leg.from,leg.to,selection);
+      button.focus({preventScroll:true});
+      repaint();
+    });
+    function previewBranch() {
+      routeMapEditor.branchPreview = selection;
+      repaint();
     }
-    saveRouteTrackChoice(routeMapEditor,leg.from,leg.to,{itemId:option.item.id,lane:option.lane,node:option.node});
-    menu.hidden = true;
-    canvas.focus({preventScroll:true});
-  }));
+    choice.addEventListener('focus',previewBranch);
+    choice.addEventListener('pointerenter',previewBranch);
+    return choice;
+  });
   menu.replaceChildren(element('strong',{},'Choose track at junction'),...choices);
   menu.hidden = false;
   const bounds = viewport.getBoundingClientRect();
-  menu.style.left = `${Math.max(8,Math.min(event.clientX-bounds.left,viewport.clientWidth-menu.offsetWidth-8))}px`;
-  menu.style.top = `${Math.max(8,Math.min(event.clientY-bounds.top,viewport.clientHeight-menu.offsetHeight-8))}px`;
+  const anchor = button.getBoundingClientRect();
+  menu.style.left = `${Math.max(8,Math.min(anchor.right-bounds.left,viewport.clientWidth-menu.offsetWidth-8))}px`;
+  menu.style.top = `${Math.max(8,Math.min(anchor.bottom-bounds.top,viewport.clientHeight-menu.offsetHeight-8))}px`;
   menu.querySelector('button')?.focus({preventScroll:true});
 }
 function mapView() {

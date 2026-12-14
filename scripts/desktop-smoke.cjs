@@ -70,6 +70,62 @@ app.whenReady().then(async () => {
     button.click();
   })()`);
   const tool = name => `section[aria-label="${name}"]`;
+  if (process.argv.includes('--route-stops')) {
+    const {cities,newWorld} = await import('../src/railway.js');
+    const saved = newWorld(cities[0],'Route stops test');
+    const {lat,lon} = saved.city;
+    const point = (y,x) => ({lat:lat+y,lon:lon+x});
+    const rail = {kind:'track',track:'standard',trackType:'standard',lanes:1,elevation:'surface',power:'none'};
+    const junction = point(0,0);
+    const west = point(0,-.008), east = point(0,.008);
+    saved.stations = [
+      {...rail,kind:'station',id:'west',name:'West Station',platforms:2,platformSlots:[0,1],length:170,points:[point(0,-.01),west]},
+      {...rail,kind:'station',id:'east',name:'East Station',platforms:1,length:170,points:[east,point(0,.01)]},
+    ];
+    saved.tracks = [
+      {...rail,id:'west-approach',points:[west,junction]},
+      {...rail,id:'east-approach',points:[junction,east]},
+      {...rail,id:'branch',points:[junction,point(.008,.006)]},
+    ];
+    await store.save(1,saved);
+    await window.loadFile(join(__dirname,'../src/index.html'));
+    await waitFor('.home');
+    await click('Save 1' + saved.name,'.slots');
+    await waitFor('#viewport');
+    await run("localStorage.setItem('tutorial:Routes','seen')");
+    await click('Routes','.toolbar');
+    await click('Create route',tool('Routes'));
+    await click('Stops',tool('Routes'));
+    await click('Edit on map',tool('Routes'));
+    const clickMarker = selector => run(`(() => {
+      const button = document.querySelector(${JSON.stringify(selector)});
+      const {left,top,width,height} = button.getBoundingClientRect();
+      if (document.elementFromPoint(left+width/2,top+height/2) !== button) return false;
+      button.click();
+      return true;
+    })()`);
+    for (const [name,platform] of [['West Station',1],['West Station',2],['East Station',1]]) {
+      const selector = `.route-map-marker:not([hidden]) button[aria-label="Stop at ${name}, platform ${platform}"]`;
+      await waitFor(selector);
+      assert.ok(await clickMarker(selector),`${name} platform ${platform} has a clickable map button`);
+    }
+    assert.deepEqual(await run("[...document.querySelectorAll('.route-map-stop-label')].map(item => item.textContent)"),
+      ['Stop 1: West Station · Platform 2','Stop 2: East Station · Platform 1']);
+    assert.equal(await run("document.querySelector('.route-map-marker button').getBoundingClientRect().width"),18);
+    assert.ok(await clickMarker('.route-map-marker-junction:not([hidden]) button'),'The junction has a clickable map button');
+    await waitFor('.route-branch-menu:not([hidden])');
+    assert.equal(await run("document.querySelectorAll('.route-branch-menu button').length"),3);
+    await run("document.querySelectorAll('.route-branch-menu button')[1].click()");
+    await click('Done','.route-map-editor-bar');
+    assert.deepEqual(await run("[...document.querySelectorAll('.route-stop strong')].map(item => item.textContent)"),
+      ['West Station','East Station']);
+    assert.deepEqual(await run("[...document.querySelectorAll('.route-stop select')].map(item => item.value)"),['2','1']);
+    assert.match(await run("document.querySelector('.route-path-node').textContent"),/Junction 1/);
+    assert.equal(await run("document.querySelector('.route-map-markers')"),null);
+    assert.deepEqual(errors,[]);
+    console.log('Route stops smoke test passed');
+    return;
+  }
   if (process.argv.includes('--starting-cities')) {
     web.debugger.attach('1.3');
     await web.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});

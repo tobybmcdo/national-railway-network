@@ -188,11 +188,12 @@ export function stationPassSpeed(station) {
   return mph((trackTypes[station.trackType] ?? trackTypes.standard).platformMph);
 }
 
-function platformAdjacent(station,lane) {
+function platformAdjacent(station,lane,platform) {
   if (!station.platforms) return false;
   if (lane == null) return true;
   const slots = station.platformSlots ?? stationPlatformSlots(station.lanes,station.platforms);
-  return slots.some(slot => lane === station.lanes-slot || lane === station.lanes-slot-1);
+  return slots.some((slot,index) => (platform == null || platform === index+1) &&
+    (lane === station.lanes-slot || lane === station.lanes-slot-1));
 }
 
 export function sameTrackCharacteristics(a,b) {
@@ -439,16 +440,18 @@ function railEndpoint(item,point,fraction) {
   return elevation ? `${endpoint(point)},${elevation}` : endpoint(point);
 }
 
-export function findRailPath(world, origin, destination, unit, trackChoices = []) {
+export function findRailPath(world, origin, destination, unit, trackChoices = [], stopPlatforms) {
   const model = trainModel(unit);
   if (!model) throw new Error('Unknown train model.');
   const items = [...world.tracks, ...world.stations].filter(item => compatible(item,model));
   // Older saves can contain centerline-only connections.
-  return findPath(items,origin,destination,parallelTrackPaths,false,trackChoices) ??
-    findPath(items.filter(item => !item.laneConnection && !item.crossover),origin,destination,item => [item.points],true,trackChoices);
+  const path = findPath(items,origin,destination,parallelTrackPaths,false,trackChoices,stopPlatforms);
+  if (path || world.stations.some(station => (station.id === origin || station.id === destination) &&
+      station.lanes > 1 && stopPlatforms?.[station.id] != null)) return path;
+  return findPath(items.filter(item => !item.laneConnection && !item.crossover),origin,destination,item => [item.points],true,trackChoices);
 }
 
-function findPath(items,origin,destination,pathsFor,centerlineOnly = false,trackChoices = []) {
+function findPath(items,origin,destination,pathsFor,centerlineOnly = false,trackChoices = [],stopPlatforms) {
   const graph = new Map();
   const crossoverCuts = new Map();
   for (const {crossover} of items) {
@@ -475,7 +478,10 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false,track
       const end = railEndpoint(item,last,1);
       if (item.kind === 'station') {
         const {before,after} = stationPathHalves(points);
-        const midpoint = item.id === origin || item.id === destination ? item.id : `${item.id}:lane:${lane}`;
+        const platform = stopPlatforms?.[item.id];
+        const stopsHere = (item.id === origin || item.id === destination) &&
+          (platform == null || platformAdjacent(item,lane,platform));
+        const midpoint = stopsHere ? item.id : `${item.id}:lane:${lane}`;
         const adjacent = platformAdjacent(item,centerlineOnly ? null : lane);
         addEdge(start, midpoint, before, item,lane,adjacent);
         addEdge(midpoint, start, before.toReversed(), item,lane,adjacent);
@@ -589,9 +595,16 @@ export function routePlan(world, route, service, periodId) {
     || station.length < model.length)) {
     throw new Error('Each stop needs compatible track and a platform long enough for the trainset.');
   }
+  for (const station of stations) {
+    const platform = route.stopPlatforms?.[station.id];
+    if (platform != null && (!Number.isInteger(platform) || platform < 1 || platform > station.platforms)) {
+      throw new Error(`Choose a valid platform at ${station.name}.`);
+    }
+  }
   if (!route.loop) {
     for (const [index, platform] of [[0, route.firstPlatform], [stations.length - 1, route.lastPlatform]]) {
-      if (platform != null && (!Number.isInteger(platform) || platform < 1 || platform > stations[index].platforms)) {
+      if (route.stopPlatforms?.[stations[index].id] == null && platform != null &&
+          (!Number.isInteger(platform) || platform < 1 || platform > stations[index].platforms)) {
         throw new Error('Choose a valid platform at each terminus.');
       }
     }
@@ -602,8 +615,14 @@ export function routePlan(world, route, service, periodId) {
   const legs = sequence.slice(1).map((stop, index) => {
     const from = sequence[index];
     const trackChoices = route.trackChoices?.find(choice => choice.from === from && choice.to === stop)?.segments ?? [];
-    const plan = findRailPath(world, from, stop, unit, trackChoices);
-    if (!plan) throw new Error(`No compatible track connects ${stations[index].name} to ${stations[(index + 1) % stations.length].name}.`);
+    const plan = findRailPath(world, from, stop, unit, trackChoices, route.stopPlatforms);
+    if (!plan) {
+      const label = station => {
+        const platform = route.stopPlatforms?.[station.id];
+        return platform == null ? station.name : `${station.name} (platform ${platform})`;
+      };
+      throw new Error(`No compatible track connects ${label(stations[index])} to ${label(stations[(index + 1) % stations.length])}.`);
+    }
     const segments = plan.segments.map(segment => {
       const item = infrastructure.get(segment.itemId);
       const dieselMode = normalizedPower(item.power) !== normalizedPower(model.power);
