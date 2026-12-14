@@ -12,6 +12,7 @@ import majorPlacesIndex from './basemap/geo-major-places-index.js';
 import placesIndex from './basemap/geo-places-index.js';
 import countiesIndex from './basemap/geo-counties-index.js';
 import zipsIndex from './basemap/geo-zips-index.js';
+import { endRendererTimer, startRendererTimer } from './performance-profile.js';
 
 export const landUseStyles = {
   schools:{label:'Schools, colleges and universities',color:'#514235'},
@@ -282,6 +283,7 @@ function readVisibleTiles(repaint) {
     .sort((a,b) => Number(b.visible)-Number(a.visible) || a.distance-b.distance);
   for (const tile of available.slice(0,Math.max(0,maxTileReads-pendingTiles.size))) {
     pendingTiles.add(tile.key);
+    const profileStarted = startRendererTimer();
     window.railwayMap.readTile(tile.bundle,tile.id).then(async bytes => {
       if (!wantedTiles.has(tile.key)) return;
       const {labels,paths} = await decodeMapTile(bytes);
@@ -290,6 +292,7 @@ function readVisibleTiles(repaint) {
       if (wantedTiles.has(tile.key)) decodedTiles.set(tile.key,null);
       console.error('Could not load offline map tile ' + tile.key,error);
     }).finally(() => {
+      endRendererTimer('tile_read_and_decode',profileStarted);
       pendingTiles.delete(tile.key);
       if (wantedTiles.size) {
         readVisibleTiles(repaint);

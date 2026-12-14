@@ -16,6 +16,7 @@ import { boundaryLayers, mapLayerEnabled } from './geography-layers.js';
 import { findToolPosition, toolGap } from './tool-layout.js';
 import { createTutorialSpotlight, overviewGuide, toolGuides } from './tutorial.js';
 import { collegeCityMaps, largeCityMaps } from './city-map-locations.js';
+import { timeRenderer } from './performance-profile.js';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
@@ -755,7 +756,9 @@ function repaint(fromFrame = false,dynamicOnly = false) {
     if (!current.has(entry.route.id) || onDuty) current.set(entry.route.id,entry);
   }
   const visibleDraft = windows.has('Build') ? activeDraft() : undefined;
-  const view = drawMap(canvas,camera,world,{
+  const trains = mapLayerEnabled(world.layers,'trains')
+    ? timeRenderer('train_simulation',() => getActiveTrains(schedules,world.clock)) : [];
+  const view = timeRenderer(dynamicOnly ? 'map_dynamic_draw' : 'map_full_draw',() => drawMap(canvas,camera,world,{
     repaint,
     dragging:mapDragging,
     zooming:!!zoomMotion,
@@ -766,8 +769,8 @@ function repaint(fromFrame = false,dynamicOnly = false) {
     laneConnections:[placement?.start,placement?.end,hoveredConnection].filter(snap => snap?.laneMap),
     inactiveDrafts:world.projects.flatMap(project => project === visibleDraft ? [] : project.items),
     routes:[...current.values()],
-    trains:mapLayerEnabled(world.layers,'trains') ? getActiveTrains(schedules,world.clock) : [],
-  });
+    trains,
+  }));
   const latitude = view.unproject({x:0,y:canvas.clientHeight-24}).lat;
   const bars = viewport.querySelector('.map-scale').children;
   mapScaleBars(camera.zoom/Math.cos(latitude*Math.PI/180)).forEach(({label,width},index) => {
