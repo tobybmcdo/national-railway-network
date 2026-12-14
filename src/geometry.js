@@ -245,7 +245,7 @@ export function closestTrackPosition(point,tracks,radius,interiorOnly = false,in
       const offset = distances[index]+t*(distances[index+1]-distances[index]);
       if (interiorOnly && Math.min(offset,total-offset) < 2) continue;
       nearest = separation;
-      result = {track,fraction:offset/total,point:interpolatePoint(path[index],path[index+1],t),
+      result = {track,fraction:offset/total,point:interpolatePoint(path[index],path[index+1],t),distance:separation,
         ...(individualLanes ? {lane} : {})};
     }
   }

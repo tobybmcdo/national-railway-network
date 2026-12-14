@@ -590,7 +590,14 @@ test('routes enforce connectivity, electrification, length, and terminus platfor
   buildProject(world, 'starter');
   const unit = buyTrain(world, 'diesel', 4);
   const route = { stops: [a.id, b.id], firstPlatform: 1 };
-  assert.equal(routePlan(world, route, { unitId: unit.id, interval: 10 }).legs[0].segments.length, 3);
+  const originalPlan = routePlan(world, route, { unitId: unit.id, interval: 10 });
+  assert.equal(originalPlan.legs[0].segments.length, 3);
+  const selectedTrack = originalPlan.legs[0].segments[1];
+  const guidedPlan = routePlan(world,{...route,trackChoices:[{from:a.id,to:b.id,
+    segments:[{itemId:selectedTrack.itemId,lane:selectedTrack.lane}]}]},{unitId:unit.id,interval:10});
+  assert.ok(guidedPlan.legs[0].segments.some(segment => segment.itemId === selectedTrack.itemId));
+  assert.throws(() => routePlan(world,{...route,trackChoices:[{from:a.id,to:b.id,
+    segments:[{itemId:'missing track',lane:0}]}]},{unitId:unit.id,interval:10}),/connects/);
   assert.throws(() => routePlan(world, { ...route, firstPlatform: 2 }, { unitId: unit.id, interval: 10 }), /terminus/);
   const electric = buyTrain(world, 'electric', 4);
   assert.throws(() => routePlan(world, route, { unitId: electric.id, interval: 10 }), /compatible/);
@@ -796,6 +803,10 @@ test('each parallel track connects to its matching lane in either placement dire
   const unit = {modelId:'diesel'};
   const route = findRailPath(world,'from','to',unit);
   assert.deepEqual(route.segments.find(segment => segment.itemId === 'corridor').points,existing[5]);
+  const branchNode = endpoint(world.tracks[1].points[0]);
+  const guided = findRailPath(world,'from','to',unit,[{itemId:'branch',lane:0,node:branchNode}]);
+  assert.ok(guided.segments.some(segment => segment.itemId === 'branch'));
+  assert.equal(findRailPath(world,'from','to',unit,[{itemId:'missing track',lane:0}]),null);
   assert.equal(findRailPath(world,'wrong lane','to',unit),null);
 });
 

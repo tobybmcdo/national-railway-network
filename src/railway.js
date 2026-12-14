@@ -439,16 +439,16 @@ function railEndpoint(item,point,fraction) {
   return elevation ? `${endpoint(point)},${elevation}` : endpoint(point);
 }
 
-export function findRailPath(world, origin, destination, unit) {
+export function findRailPath(world, origin, destination, unit, trackChoices = []) {
   const model = trainModel(unit);
   if (!model) throw new Error('Unknown train model.');
   const items = [...world.tracks, ...world.stations].filter(item => compatible(item,model));
   // Older saves can contain centerline-only connections.
-  return findPath(items,origin,destination,parallelTrackPaths) ??
-    findPath(items.filter(item => !item.laneConnection && !item.crossover),origin,destination,item => [item.points],true);
+  return findPath(items,origin,destination,parallelTrackPaths,false,trackChoices) ??
+    findPath(items.filter(item => !item.laneConnection && !item.crossover),origin,destination,item => [item.points],true,trackChoices);
 }
 
-function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
+function findPath(items,origin,destination,pathsFor,centerlineOnly = false,trackChoices = []) {
   const graph = new Map();
   const crossoverCuts = new Map();
   for (const {crossover} of items) {
@@ -461,9 +461,9 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
       crossoverCuts.get(key).add(to);
     }
   }
-  function addEdge(from, to, points, item, adjacent = false) {
+  function addEdge(from, to, points, item, lane, adjacent = false) {
     const edges = graph.get(from) ?? [];
-    edges.push({ to, points, itemId: item.id, length: pathLength(points), platformAdjacent:adjacent });
+    edges.push({ to, points, itemId: item.id, lane, length: pathLength(points), platformAdjacent:adjacent });
     graph.set(from, edges);
   }
 
@@ -477,10 +477,10 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
         const {before,after} = stationPathHalves(points);
         const midpoint = item.id === origin || item.id === destination ? item.id : `${item.id}:lane:${lane}`;
         const adjacent = platformAdjacent(item,centerlineOnly ? null : lane);
-        addEdge(start, midpoint, before, item,adjacent);
-        addEdge(midpoint, start, before.toReversed(), item,adjacent);
-        addEdge(midpoint, end, after, item,adjacent);
-        addEdge(end, midpoint, after.toReversed(), item,adjacent);
+        addEdge(start, midpoint, before, item,lane,adjacent);
+        addEdge(midpoint, start, before.toReversed(), item,lane,adjacent);
+        addEdge(midpoint, end, after, item,lane,adjacent);
+        addEdge(end, midpoint, after.toReversed(), item,lane,adjacent);
       } else {
         const cuts = crossoverCuts.get(`${item.id}:${lane}`);
         const fractions = cuts ? [...cuts].sort((a,b) => a-b) : [0,1];
@@ -489,38 +489,47 @@ function findPath(items,origin,destination,pathsFor,centerlineOnly = false) {
           const section = cuts ? sliceTrackPath(points,from,to) : points;
           const a = railEndpoint(item,section[0],from);
           const b = railEndpoint(item,section.at(-1),to);
-          addEdge(a,b,section,item);
-          addEdge(b,a,section.toReversed(),item);
+          addEdge(a,b,section,item,lane);
+          addEdge(b,a,section.toReversed(),item,lane);
         }
       }
     }
   }
 
-  const frontier = new Map([[origin, 0]]);
+  const startKey = `${origin}\u0000${0}`;
+  const frontier = new Map([[startKey,{node:origin,choiceIndex:0,length:0}]]);
   const settled = new Set();
   const previous = new Map();
   while (frontier.size) {
-    let node;
+    let stateKey;
+    let state;
     let best = Infinity;
-    for (const [candidate, length] of frontier) {
-      if (length < best) [node, best] = [candidate, length];
+    for (const [candidateKey, candidate] of frontier) {
+      if (candidate.length < best) [stateKey, state, best] = [candidateKey,candidate,candidate.length];
     }
-    if (node === destination) {
+    const {node,choiceIndex} = state;
+    if (node === destination && choiceIndex === trackChoices.length) {
       const segments = [];
-      for (let cursor = destination; cursor !== origin;) {
-        const edge = previous.get(cursor);
-        segments.push(edge);
-        cursor = edge.from;
+      for (let cursor = stateKey; cursor !== startKey;) {
+        const prior = previous.get(cursor);
+        segments.push(prior.edge);
+        cursor = prior.from;
       }
       return { length: best, segments: segments.reverse() };
     }
-    frontier.delete(node);
-    settled.add(node);
+    frontier.delete(stateKey);
+    settled.add(stateKey);
     for (const edge of graph.get(node) ?? []) {
+      const choice = trackChoices[choiceIndex];
+      const consumesChoice = choice?.itemId === edge.itemId &&
+        (choice.lane == null || choice.lane === edge.lane) &&
+        (choice.node == null || choice.node === node);
+      const nextChoiceIndex = choiceIndex + Number(consumesChoice);
+      const nextKey = `${edge.to}\u0000${nextChoiceIndex}`;
       const next = best + edge.length;
-      if (!settled.has(edge.to) && next < (frontier.get(edge.to) ?? Infinity)) {
-        frontier.set(edge.to, next);
-        previous.set(edge.to, { ...edge, from: node });
+      if (!settled.has(nextKey) && next < (frontier.get(nextKey)?.length ?? Infinity)) {
+        frontier.set(nextKey,{node:edge.to,choiceIndex:nextChoiceIndex,length:next});
+        previous.set(nextKey,{from:stateKey,edge:{...edge,from:node}});
       }
     }
   }
@@ -591,7 +600,9 @@ export function routePlan(world, route, service, periodId) {
   const streetSpeedFactor = ({morning:.5,day:25/30,evening:.5})[periodId] ?? 1;
   const sequence = route.loop ? [...stops, stops[0]] : stops;
   const legs = sequence.slice(1).map((stop, index) => {
-    const plan = findRailPath(world, sequence[index], stop, unit);
+    const from = sequence[index];
+    const trackChoices = route.trackChoices?.find(choice => choice.from === from && choice.to === stop)?.segments ?? [];
+    const plan = findRailPath(world, from, stop, unit, trackChoices);
     if (!plan) throw new Error(`No compatible track connects ${stations[index].name} to ${stations[(index + 1) % stations.length].name}.`);
     const segments = plan.segments.map(segment => {
       const item = infrastructure.get(segment.itemId);
